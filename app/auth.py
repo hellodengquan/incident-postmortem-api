@@ -23,24 +23,42 @@ def get_password_hash(password: str) -> str:
     return bcrypt.hashpw(password.encode('utf-8'), bcrypt.gensalt()).decode('utf-8')
 
 
-def create_access_token(data: dict, expires_delta: Optional[timedelta] = None) -> str:
+def create_access_token(data: dict, expires_delta: Optional[timedelta] = None,
+                         password_changed_at: Optional[datetime] = None) -> str:
     to_encode = data.copy()
+    now = datetime.utcnow()
     if expires_delta:
-        expire = datetime.utcnow() + expires_delta
+        expire = now + expires_delta
     else:
-        expire = datetime.utcnow() + timedelta(minutes=settings.ACCESS_TOKEN_EXPIRE_MINUTES)
-    to_encode.update({"exp": expire, "type": "access"})
+        expire = now + timedelta(minutes=settings.ACCESS_TOKEN_EXPIRE_MINUTES)
+    to_encode.update({
+        "exp": expire,
+        "iat": now,
+        "type": "access",
+        "jti": secrets.token_urlsafe(24),
+    })
+    if password_changed_at is not None:
+        to_encode["pwd_iat"] = password_changed_at.timestamp()
     encoded_jwt = jwt.encode(to_encode, settings.SECRET_KEY, algorithm=settings.ALGORITHM)
     return encoded_jwt
 
 
-def create_refresh_token(data: dict, expires_delta: Optional[timedelta] = None) -> str:
+def create_refresh_token(data: dict, expires_delta: Optional[timedelta] = None,
+                          password_changed_at: Optional[datetime] = None) -> str:
     to_encode = data.copy()
+    now = datetime.utcnow()
     if expires_delta:
-        expire = datetime.utcnow() + expires_delta
+        expire = now + expires_delta
     else:
-        expire = datetime.utcnow() + timedelta(days=settings.REFRESH_TOKEN_EXPIRE_DAYS)
-    to_encode.update({"exp": expire, "type": "refresh"})
+        expire = now + timedelta(days=settings.REFRESH_TOKEN_EXPIRE_DAYS)
+    to_encode.update({
+        "exp": expire,
+        "iat": now,
+        "type": "refresh",
+        "jti": secrets.token_urlsafe(32),
+    })
+    if password_changed_at is not None:
+        to_encode["pwd_iat"] = password_changed_at.timestamp()
     encoded_jwt = jwt.encode(to_encode, settings.REFRESH_SECRET_KEY, algorithm=settings.ALGORITHM)
     return encoded_jwt
 
@@ -88,6 +106,7 @@ async def get_current_user(
         username: str = payload.get("sub")
         if username is None:
             raise credentials_exception
+        token_pwd_iat = payload.get("pwd_iat")
         token_data = schemas.TokenData(username=username, token_type="access")
     except JWTError:
         raise credentials_exception
@@ -99,6 +118,13 @@ async def get_current_user(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Inactive user"
         )
+    if user.last_password_change_at is not None:
+        if token_pwd_iat is None or user.last_password_change_at.timestamp() > token_pwd_iat + 1:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="密码已变更，请重新登录",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
     return user
 
 
@@ -134,7 +160,8 @@ def change_user_password(
     db: Session,
     user: models.User,
     old_password: str,
-    new_password: str
+    new_password: str,
+    invalidate_all_sessions: bool = True,
 ) -> bool:
     if not verify_password(old_password, user.hashed_password):
         return False
@@ -142,7 +169,35 @@ def change_user_password(
     user.is_default_password = False
     user.last_password_change_at = datetime.utcnow()
     db.flush()
+    if invalidate_all_sessions:
+        revoke_all_refresh_tokens(db, user.id)
+    db.flush()
     return True
+
+
+def validate_refresh_token(db: Session, token: str) -> Optional[models.User]:
+    payload = decode_refresh_token(token)
+    if not payload:
+        return None
+    username = payload.get("sub")
+    if not username:
+        return None
+    user = get_user_by_username(db, username)
+    if not user or not user.is_active:
+        return None
+    token_pwd_iat = payload.get("pwd_iat")
+    if user.last_password_change_at is not None:
+        if token_pwd_iat is None or user.last_password_change_at.timestamp() > token_pwd_iat + 1:
+            return None
+    db_token = db.query(models.RefreshToken).filter(
+        models.RefreshToken.token == token,
+        models.RefreshToken.is_revoked == False
+    ).first()
+    if not db_token:
+        return None
+    if db_token.expires_at.replace(tzinfo=None) < datetime.utcnow():
+        return None
+    return user
 
 
 def store_refresh_token(
@@ -163,36 +218,41 @@ def store_refresh_token(
     return db_token
 
 
-def revoke_all_refresh_tokens(db: Session, user_id: int) -> None:
-    db.query(models.RefreshToken).filter(
+def revoke_all_refresh_tokens(db: Session, user_id: int, revoked_by_id: int = None) -> int:
+    now = datetime.utcnow()
+    updated = db.query(models.RefreshToken).filter(
         models.RefreshToken.user_id == user_id,
         models.RefreshToken.is_revoked == False
-    ).update({"is_revoked": True, "revoked_at": datetime.utcnow()})
+    ).update({
+        "is_revoked": True,
+        "revoked_at": now,
+        "revoked_by": revoked_by_id,
+    }, synchronize_session=False)
     db.flush()
+    return updated
 
 
-def validate_refresh_token(db: Session, token: str) -> Optional[models.User]:
-    payload = decode_refresh_token(token)
-    if not payload:
-        return None
+def revoke_single_refresh_token(db: Session, token_id: int, revoked_by_id: int = None) -> bool:
+    db_token = db.query(models.RefreshToken).filter(models.RefreshToken.id == token_id).first()
+    if not db_token or db_token.is_revoked:
+        return False
+    db_token.is_revoked = True
+    db_token.revoked_at = datetime.utcnow()
+    db_token.revoked_by = revoked_by_id
+    db.flush()
+    return True
 
-    username: str = payload.get("sub")
-    if not username:
-        return None
 
-    db_token = db.query(models.RefreshToken).filter(
-        models.RefreshToken.token == token,
-        models.RefreshToken.is_revoked == False
-    ).first()
+def update_token_last_used(db: Session, token: str, client_ip: str = None, user_agent: str = None) -> None:
+    db_token = db.query(models.RefreshToken).filter(models.RefreshToken.token == token).first()
     if not db_token:
-        return None
-    if db_token.expires_at < datetime.utcnow():
-        return None
-
-    user = get_user_by_username(db, username=username)
-    if not user or not user.is_active:
-        return None
-    return user
+        return
+    db_token.last_used_at = datetime.utcnow()
+    if client_ip:
+        db_token.client_ip = client_ip
+    if user_agent:
+        db_token.user_agent = user_agent
+    db.flush()
 
 
 def add_action_item_history(

@@ -3,7 +3,7 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from app.config import settings
 from app.database import engine, Base, SessionLocal
-from app.routers import auth, incidents, action_items, templates, reminders, similar_incidents, export, users
+from app.routers import auth, incidents, action_items, templates, reminders, similar_incidents, export, users, timezone
 from app.routers.templates import init_default_templates
 from app.auth import get_password_hash
 from app import models
@@ -76,3 +76,4 @@ app.include_router(reminders.router, prefix=settings.API_V1_STR)
 app.include_router(similar_incidents.router, prefix=settings.API_V1_STR)
 app.include_router(export.router, prefix=settings.API_V1_STR)
 app.include_router(users.router, prefix=settings.API_V1_STR)
+app.include_router(timezone.router, prefix=settings.API_V1_STR)

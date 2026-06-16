@@ -1,10 +1,11 @@
 from fastapi import APIRouter, Depends, HTTPException, Query, status, Body
 from sqlalchemy.orm import Session
 from typing import List, Optional
-from datetime import datetime
+from datetime import datetime, timedelta
 
 from app.database import get_db
 from app.auth import get_current_user, require_role, add_action_item_history
+from app.config import settings
 from app import models, schemas
 
 router = APIRouter(prefix="/incidents/{incident_id}/action-items", tags=["改进措施"])
@@ -21,6 +22,51 @@ def _check_and_update_overdue(db: Session, action_item: models.ActionItem) -> No
             old_status = action_item.status.value if hasattr(action_item.status, 'value') else action_item.status
             action_item.status = models.ActionItemStatus.OVERDUE
             action_item.overdue_count = (action_item.overdue_count or 0) + 1
+
+
+def _apply_sla_level(action_item: models.ActionItem) -> int:
+    if not action_item.due_date:
+        return 0
+    now = datetime.utcnow()
+    overdue_hours = (now - action_item.due_date).total_seconds() / 3600.0
+    if overdue_hours < 0:
+        return 0
+    level = 0
+    if overdue_hours >= settings.SLA_ESCALATION_LEVEL1_HOURS:
+        level = 1
+    if overdue_hours >= settings.SLA_ESCALATION_LEVEL2_HOURS:
+        level = 2
+    if overdue_hours >= settings.SLA_ESCALATION_LEVEL3_HOURS:
+        level = 3
+    return level
+
+
+def _check_and_apply_sla_escalation(db: Session, action_item: models.ActionItem,
+                                     actor_id: int) -> int:
+    if not settings.SLA_AUTO_ESCALATE:
+        return 0
+    if action_item.status in [
+        models.ActionItemStatus.COMPLETED,
+        models.ActionItemStatus.CANCELLED,
+    ]:
+        return 0
+    target_level = _apply_sla_level(action_item)
+    current_level = action_item.escalation_level or 0
+    escalated = 0
+    if target_level > current_level:
+        for _ in range(target_level - current_level):
+            current_level += 1
+            action_item.status = models.ActionItemStatus.ESCALATED
+            action_item.escalation_level = current_level
+            action_item.escalated_at = datetime.utcnow()
+            action_item.escalated_by = actor_id
+            add_action_item_history(
+                db, action_item.id, "auto_escalate", actor_id,
+                old_value=f"level_{current_level - 1}",
+                new_value=f"level_{current_level} | SLA auto-escalation"
+            )
+            escalated += 1
+    return escalated
 
 
 @router.get("", response_model=List[schemas.ActionItemResponse])
@@ -44,6 +90,7 @@ async def list_action_items(
     items = query.order_by(models.ActionItem.priority, models.ActionItem.created_at.desc()).all()
     for item in items:
         _check_and_update_overdue(db, item)
+        _check_and_apply_sla_escalation(db, item, current_user.id)
     db.commit()
 
     return items
@@ -543,6 +590,7 @@ async def get_overdue_summary(
 
     for item in all_items:
         _check_and_update_overdue(db, item)
+        _check_and_apply_sla_escalation(db, item, current_user.id)
     db.commit()
 
     items = db.query(models.ActionItem).filter(
@@ -573,3 +621,91 @@ async def get_overdue_summary(
                       "in_progress"
         }
     }
+
+
+@router.get("/sla/info")
+async def get_sla_info(
+    incident_id: int,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(get_current_user)
+):
+    incident = db.query(models.Incident).filter(models.Incident.id == incident_id).first()
+    if not incident:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Incident not found"
+        )
+    items = db.query(models.ActionItem).filter(
+        models.ActionItem.incident_id == incident_id
+    ).all()
+
+    per_item = []
+    for item in items:
+        target = _apply_sla_level(item)
+        overdue_hours = 0
+        if item.due_date:
+            overdue_hours = round(max(0, (datetime.utcnow() - item.due_date).total_seconds() / 3600.0), 2)
+        per_item.append({
+            "action_item_id": item.id,
+            "title": item.title,
+            "status": item.status.value if hasattr(item.status, "value") else item.status,
+            "due_date": item.due_date.isoformat() if item.due_date else None,
+            "overdue_hours": overdue_hours,
+            "current_escalation_level": item.escalation_level or 0,
+            "target_sla_level": target,
+            "needs_escalation": target > (item.escalation_level or 0),
+        })
+
+    return {
+        "incident_id": incident_id,
+        "sla_auto_escalate_enabled": settings.SLA_AUTO_ESCALATE,
+        "sla_levels_hours": {
+            "level_1": settings.SLA_ESCALATION_LEVEL1_HOURS,
+            "level_2": settings.SLA_ESCALATION_LEVEL2_HOURS,
+            "level_3": settings.SLA_ESCALATION_LEVEL3_HOURS,
+        },
+        "action_items": per_item,
+    }
+
+
+@router.post("/sla/run-escalation")
+async def run_sla_escalation(
+    incident_id: int,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(require_role(["admin", "editor"]))
+):
+    try:
+        incident = db.query(models.Incident).filter(models.Incident.id == incident_id).first()
+        if not incident:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Incident not found"
+            )
+        items = db.query(models.ActionItem).filter(
+            models.ActionItem.incident_id == incident_id
+        ).all()
+
+        escalated_total = 0
+        escalated_items = []
+        for item in items:
+            _check_and_update_overdue(db, item)
+            count = _check_and_apply_sla_escalation(db, item, current_user.id)
+            if count > 0:
+                escalated_total += count
+                escalated_items.append({"id": item.id, "title": item.title, "levels_escalated": count})
+        db.commit()
+        return {
+            "incident_id": incident_id,
+            "auto_escalate_enabled": settings.SLA_AUTO_ESCALATE,
+            "total_levels_escalated": escalated_total,
+            "escalated_items": escalated_items,
+        }
+    except HTTPException:
+        db.rollback()
+        raise
+    except Exception as e:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"执行SLA升级失败: {str(e)}"
+        )

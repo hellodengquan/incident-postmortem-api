@@ -54,8 +54,8 @@ class User(Base):
 
     incidents_created = relationship("Incident", foreign_keys="Incident.creator_id", back_populates="creator")
     action_items_assigned = relationship("ActionItem", foreign_keys="ActionItem.assignee_id", back_populates="assignee")
-    reminders = relationship("Reminder", back_populates="user")
-    refresh_tokens = relationship("RefreshToken", back_populates="user", cascade="all, delete-orphan")
+    reminders = relationship("Reminder", foreign_keys="Reminder.user_id", back_populates="user")
+    refresh_tokens = relationship("RefreshToken", foreign_keys="RefreshToken.user_id", back_populates="user", cascade="all, delete-orphan")
     action_items_approved = relationship("ActionItem", foreign_keys="ActionItem.extension_approver_id", back_populates="extension_approver")
 
     created_at = Column(DateTime(timezone=True), server_default=func.now())
@@ -71,8 +71,13 @@ class RefreshToken(Base):
     expires_at = Column(DateTime(timezone=True), nullable=False)
     is_revoked = Column(Boolean, default=False)
     revoked_at = Column(DateTime(timezone=True))
+    revoked_by = Column(Integer, ForeignKey("users.id"))
+    last_used_at = Column(DateTime(timezone=True))
+    client_ip = Column(String(100))
+    user_agent = Column(String(500))
 
-    user = relationship("User", back_populates="refresh_tokens")
+    user = relationship("User", foreign_keys=[user_id], back_populates="refresh_tokens")
+    revoker = relationship("User", foreign_keys=[revoked_by])
 
     created_at = Column(DateTime(timezone=True), server_default=func.now())
 
@@ -200,9 +205,15 @@ class Reminder(Base):
     backoff_seconds = Column(Integer, default=3600)
     related_entity_id = Column(Integer)
     related_entity_type = Column(String(50))
+    acknowledged = Column(Boolean, default=False)
+    acknowledged_at = Column(DateTime(timezone=True))
+    acknowledged_by = Column(Integer, ForeignKey("users.id"))
+    response_time_seconds = Column(Integer)
+    adaptive_factor = Column(Integer, default=1)
 
     incident = relationship("Incident", back_populates="reminders")
-    user = relationship("User", back_populates="reminders")
+    user = relationship("User", foreign_keys=[user_id], back_populates="reminders")
+    acknowledger = relationship("User", foreign_keys=[acknowledged_by])
 
     created_at = Column(DateTime(timezone=True), server_default=func.now())
 

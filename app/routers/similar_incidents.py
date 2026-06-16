@@ -5,6 +5,7 @@ from typing import List
 from app.database import get_db
 from app.auth import get_current_user, require_role
 from app.config import settings
+from app.utils.similarity import semantic_similarity, combine_similarity
 from app import models, schemas
 
 router = APIRouter(tags=["相似事故关联"])
@@ -116,6 +117,7 @@ async def find_similar_incidents(
     incident_id: int,
     limit: int = Query(10, ge=1, le=50),
     min_similarity: float = Query(None, ge=0.0, le=1.0, description="最小相似度阈值，默认使用配置"),
+    use_semantic: bool = Query(None, description="是否启用语义聚类（TF-IDF），默认读取配置"),
     db: Session = Depends(get_db),
     current_user: models.User = Depends(get_current_user)
 ):
@@ -127,6 +129,7 @@ async def find_similar_incidents(
         )
 
     threshold = min_similarity if min_similarity is not None else settings.SIMILARITY_THRESHOLD
+    use_sem = use_semantic if use_semantic is not None else settings.SIMILARITY_USE_SEMANTIC
 
     current_tags = db.query(models.IncidentTag).filter(
         models.IncidentTag.incident_id == incident_id
@@ -137,9 +140,21 @@ async def find_similar_incidents(
         models.Incident.id != incident_id
     ).all()
 
+    corpus_texts = []
+    for inc in all_incidents:
+        combined = " ".join(filter(None, [
+            inc.title, inc.description, inc.root_cause,
+            inc.impact_scope, inc.lessons_learned
+        ]))
+        corpus_texts.append(combined)
+    current_combined = " ".join(filter(None, [
+        incident.title, incident.description, incident.root_cause,
+        incident.impact_scope, incident.lessons_learned
+    ]))
+
     similar_results = []
-    for other_incident in all_incidents:
-        score = 0.0
+    for idx, other_incident in enumerate(all_incidents):
+        tag_score = 0.0
         common_tags = []
 
         other_tags = db.query(models.IncidentTag).filter(
@@ -151,31 +166,62 @@ async def find_similar_incidents(
         if common_tag_set:
             common_tags = list(common_tag_set)
             tag_score = len(common_tag_set) / max(len(current_tag_set), 1)
-            score += tag_score * 0.5
 
-        if other_incident.responsible_team == incident.responsible_team:
-            score += 0.2
+        team_score = 1.0 if other_incident.responsible_team == incident.responsible_team else 0.0
+        sev_score = 1.0 if other_incident.severity == incident.severity else 0.0
 
-        if other_incident.severity == incident.severity:
-            score += 0.1
-
-        if other_incident.root_cause and incident.root_cause:
-            root_cause_similarity = _calculate_text_similarity(
-                incident.root_cause, other_incident.root_cause
+        semantic_score = 0.0
+        if use_sem:
+            other_combined = corpus_texts[idx] if idx < len(corpus_texts) else ""
+            semantic_score = semantic_similarity(
+                current_combined, other_combined, corpus_texts + [current_combined]
             )
-            score += root_cause_similarity * 0.2
+        else:
+            if other_incident.root_cause and incident.root_cause:
+                semantic_score = _calculate_text_similarity(
+                    incident.root_cause, other_incident.root_cause
+                )
 
-        if score >= threshold:
+        final_score = combine_similarity(
+            tag_score=tag_score,
+            team_score=team_score,
+            sev_score=sev_score,
+            root_cause_semantic=semantic_score,
+        )
+
+        if final_score >= threshold:
+            detail = schemas.SimilarityDetail(
+                tag_score=round(tag_score, 4),
+                team_score=round(team_score, 4),
+                severity_score=round(sev_score, 4),
+                semantic_score=round(semantic_score, 4),
+                semantic_enabled=use_sem,
+            )
             similar_results.append(
                 schemas.SimilarIncidentResult(
                     incident=other_incident,
-                    similarity_score=round(score, 4),
-                    common_tags=common_tags
+                    similarity_score=round(final_score, 4),
+                    common_tags=common_tags,
+                    detail=detail,
                 )
             )
 
     similar_results.sort(key=lambda x: x.similarity_score, reverse=True)
     return similar_results[:limit]
+
+
+@router.get("/incidents/{incident_id}/similarity-config")
+async def get_similarity_config():
+    return {
+        "default_threshold": settings.SIMILARITY_THRESHOLD,
+        "use_semantic_by_default": settings.SIMILARITY_USE_SEMANTIC,
+        "weights": {
+            "tags": 0.3,
+            "team": 0.15,
+            "severity": 0.05,
+            "semantic": 0.5
+        }
+    }
 
 
 def _calculate_text_similarity(text1: str, text2: str) -> float:

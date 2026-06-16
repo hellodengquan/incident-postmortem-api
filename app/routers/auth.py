@@ -1,7 +1,8 @@
-from fastapi import APIRouter, Depends, HTTPException, status, Body
+from fastapi import APIRouter, Depends, HTTPException, status, Body, Request
 from fastapi.security import OAuth2PasswordRequestForm
 from datetime import timedelta
 from sqlalchemy.orm import Session
+from typing import Optional
 
 from app.database import get_db
 from app.auth import (
@@ -15,7 +16,9 @@ from app.auth import (
     change_user_password,
     store_refresh_token,
     revoke_all_refresh_tokens,
+    revoke_single_refresh_token,
     validate_refresh_token,
+    update_token_last_used,
 )
 from app.config import settings
 from app import schemas, models
@@ -44,10 +47,12 @@ async def login(
     access_token_expires = timedelta(minutes=settings.ACCESS_TOKEN_EXPIRE_MINUTES)
     access_token = create_access_token(
         data={"sub": user.username, "role": user.role.value},
-        expires_delta=access_token_expires
+        expires_delta=access_token_expires,
+        password_changed_at=user.last_password_change_at,
     )
     refresh_token = create_refresh_token(
-        data={"sub": user.username}
+        data={"sub": user.username},
+        password_changed_at=user.last_password_change_at,
     )
     store_refresh_token(db, user.id, refresh_token)
     db.commit()
@@ -97,10 +102,11 @@ async def get_me(current_user: models.User = Depends(get_current_user)):
 
 @router.post("/refresh", response_model=schemas.Token)
 async def refresh_token(
-    request: schemas.RefreshTokenRequest = Body(...),
+    request: Request,
+    body: schemas.RefreshTokenRequest = Body(...),
     db: Session = Depends(get_db)
 ):
-    user = validate_refresh_token(db, request.refresh_token)
+    user = validate_refresh_token(db, body.refresh_token)
     if not user:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
@@ -108,11 +114,18 @@ async def refresh_token(
             headers={"WWW-Authenticate": "Bearer"},
         )
 
+    client_ip = request.client.host if request.client else None
+    user_agent = request.headers.get("user-agent")
+    update_token_last_used(db, body.refresh_token, client_ip, user_agent)
+    db.flush()
+
     access_token_expires = timedelta(minutes=settings.ACCESS_TOKEN_EXPIRE_MINUTES)
     access_token = create_access_token(
         data={"sub": user.username, "role": user.role.value},
-        expires_delta=access_token_expires
+        expires_delta=access_token_expires,
+        password_changed_at=user.last_password_change_at,
     )
+    db.commit()
 
     return schemas.Token(
         access_token=access_token,
@@ -127,9 +140,105 @@ async def logout(
     db: Session = Depends(get_db),
     current_user: models.User = Depends(get_current_user)
 ):
-    revoke_all_refresh_tokens(db, current_user.id)
+    count = revoke_all_refresh_tokens(db, current_user.id, current_user.id)
     db.commit()
-    return {"message": "登出成功"}
+    return {"message": "登出成功", "revoked_sessions": count}
+
+
+@router.get("/sessions")
+async def list_sessions(
+    user_id: Optional[int] = None,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(get_current_user)
+):
+    target_user_id = user_id or current_user.id
+    if target_user_id != current_user.id:
+        if current_user.role.value != "admin":
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="只有管理员可以查看其他用户的会话"
+            )
+    target = db.query(models.User).filter(models.User.id == target_user_id).first()
+    if not target:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="User not found"
+        )
+    tokens = db.query(models.RefreshToken).filter(
+        models.RefreshToken.user_id == target_user_id
+    ).order_by(models.RefreshToken.created_at.desc()).all()
+
+    result = []
+    for t in tokens:
+        result.append({
+            "id": t.id,
+            "user_id": t.user_id,
+            "created_at": t.created_at,
+            "expires_at": t.expires_at,
+            "last_used_at": t.last_used_at,
+            "client_ip": t.client_ip,
+            "user_agent": t.user_agent,
+            "is_revoked": t.is_revoked,
+            "revoked_at": t.revoked_at,
+            "revoked_by": t.revoked_by,
+        })
+    return {
+        "user_id": target_user_id,
+        "total_sessions": len(tokens),
+        "active_sessions": sum(1 for t in tokens if not t.is_revoked),
+        "sessions": result
+    }
+
+
+@router.post("/sessions/{token_id}/revoke")
+async def revoke_session(
+    token_id: int,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(get_current_user)
+):
+    token = db.query(models.RefreshToken).filter(models.RefreshToken.id == token_id).first()
+    if not token:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Session not found"
+        )
+    if token.user_id != current_user.id and current_user.role.value != "admin":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="只能吊销自己的会话，或由管理员操作"
+        )
+    if token.is_revoked:
+        return {"message": "会话已被吊销", "token_id": token_id, "already_revoked": True}
+    revoked = revoke_single_refresh_token(db, token_id, current_user.id)
+    db.commit()
+    return {"message": "会话已吊销", "token_id": token_id, "revoked": revoked}
+
+
+@router.post("/users/{user_id}/kick")
+async def kick_user_sessions(
+    user_id: int,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(get_current_user)
+):
+    if current_user.role.value != "admin":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="只有管理员可以踢用户下线"
+        )
+    target = db.query(models.User).filter(models.User.id == user_id).first()
+    if not target:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="User not found"
+        )
+    count = revoke_all_refresh_tokens(db, user_id, current_user.id)
+    db.commit()
+    return {
+        "message": f"用户 {target.username} 已被强制下线，共吊销 {count} 个会话",
+        "user_id": user_id,
+        "username": target.username,
+        "revoked_sessions": count
+    }
 
 
 @router.post("/change-password")

@@ -223,10 +223,19 @@ class ReminderResponse(ReminderBase):
     sent_at: Optional[datetime] = None
     retry_count: int = 0
     backoff_seconds: int = 3600
+    acknowledged: bool = False
+    acknowledged_at: Optional[datetime] = None
+    acknowledged_by: Optional[int] = None
+    response_time_seconds: Optional[int] = None
+    adaptive_factor: int = 1
     created_at: datetime
 
     class Config:
         from_attributes = True
+
+
+class ReminderAcknowledge(BaseModel):
+    pass
 
 
 class IncidentTagResponse(BaseModel):
@@ -348,7 +357,16 @@ class TemplateResponse(TemplateBase):
         from_attributes = True
 
 
+class SimilarityDetail(BaseModel):
+    tag_score: float
+    team_score: float
+    severity_score: float
+    semantic_score: float
+    semantic_enabled: bool
+
+
 class SimilarIncidentResult(BaseModel):
     incident: IncidentResponse
     similarity_score: float
     common_tags: List[str]
+    detail: Optional[SimilarityDetail] = None

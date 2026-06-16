@@ -1,9 +1,10 @@
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from sqlalchemy.orm import Session
 from datetime import datetime
-from typing import Optional, Generator
+from typing import Optional, Generator, Tuple
 import json
+import re
 
 from app.database import get_db
 from app.auth import get_current_user
@@ -11,6 +12,46 @@ from app.utils.timezone import format_datetime_local
 from app import models, schemas
 
 router = APIRouter(tags=["报告导出"])
+
+
+def parse_range_header(range_header: Optional[str], total_size: int) -> Optional[Tuple[int, int]]:
+    if not range_header:
+        return None
+    match = re.match(r"bytes=(\d*)-(\d*)", range_header)
+    if not match:
+        return None
+    start_str, end_str = match.groups()
+    if not start_str and not end_str:
+        return None
+
+    if start_str == "":
+        suffix_len = int(end_str)
+        start = max(0, total_size - suffix_len)
+        end = total_size - 1
+    elif end_str == "":
+        start = int(start_str)
+        end = total_size - 1
+    else:
+        start = int(start_str)
+        end = int(end_str)
+
+    if start > end or start >= total_size:
+        raise HTTPException(
+            status_code=status.HTTP_416_RANGE_NOT_SATISFIABLE,
+            detail=f"Invalid Range: valid range is 0-{total_size - 1}"
+        )
+    end = min(end, total_size - 1)
+    return (start, end)
+
+
+def apply_range(content: bytes, range_info: Optional[Tuple[int, int]]) -> Tuple[bytes, int, str]:
+    total_size = len(content)
+    if not range_info:
+        return content, total_size, f"bytes */{total_size}"
+    start, end = range_info
+    chunk = content[start: end + 1]
+    content_range = f"bytes {start}-{end}/{total_size}"
+    return chunk, len(chunk), content_range
 
 
 def generate_markdown_report(incident: models.Incident, use_local_tz: bool = True) -> str:
@@ -241,6 +282,7 @@ def stream_json_chunks(
 @router.get("/incidents/{incident_id}/export/markdown")
 async def export_incident_markdown(
     incident_id: int,
+    request: Request,
     stream: bool = Query(False, description="是否使用流式导出，适合大文件"),
     use_local_tz: bool = Query(True, description="是否使用事故本地时区显示时间"),
     db: Session = Depends(get_db),
@@ -256,23 +298,43 @@ async def export_incident_markdown(
     filename = f"incident_{incident_id}_postmortem.md"
 
     if stream:
-        def gen():
-            yield generate_markdown_report(incident, use_local_tz)
+        content = generate_markdown_report(incident, use_local_tz).encode("utf-8")
+        range_header = request.headers.get("range")
+        total = len(content)
+        range_info = parse_range_header(range_header, total) if range_header else None
+        chunk, send_len, content_range = apply_range(content, range_info)
 
+        def gen(data: bytes):
+            yield data
+
+        resp_status = status.HTTP_206_PARTIAL_CONTENT if range_info else status.HTTP_200_OK
         return StreamingResponse(
-            gen(),
+            gen(chunk),
+            status_code=resp_status,
             media_type="text/markdown; charset=utf-8",
             headers={
-                "Content-Disposition": f"attachment; filename={filename}"
+                "Content-Disposition": f"attachment; filename={filename}",
+                "Accept-Ranges": "bytes",
+                "Content-Length": str(send_len),
+                "Content-Range": content_range,
             }
         )
 
-    markdown_content = generate_markdown_report(incident, use_local_tz)
+    markdown_content = generate_markdown_report(incident, use_local_tz).encode("utf-8")
+    range_header = request.headers.get("range")
+    range_info = parse_range_header(range_header, len(markdown_content)) if range_header else None
+    chunk, send_len, content_range = apply_range(markdown_content, range_info)
+    resp_status = status.HTTP_206_PARTIAL_CONTENT if range_info else status.HTTP_200_OK
+
     return Response(
-        content=markdown_content,
+        content=chunk,
+        status_code=resp_status,
         media_type="text/markdown; charset=utf-8",
         headers={
-            "Content-Disposition": f"attachment; filename={filename}"
+            "Content-Disposition": f"attachment; filename={filename}",
+            "Accept-Ranges": "bytes",
+            "Content-Length": str(send_len),
+            "Content-Range": content_range,
         }
     )
 
@@ -280,6 +342,7 @@ async def export_incident_markdown(
 @router.get("/incidents/{incident_id}/export/json")
 async def export_incident_json(
     incident_id: int,
+    request: Request,
     use_local_tz: bool = Query(True, description="是否使用事故本地时区显示时间"),
     db: Session = Depends(get_db),
     current_user: models.User = Depends(get_current_user)
@@ -293,11 +356,22 @@ async def export_incident_json(
 
     report_data = generate_json_report(incident, use_local_tz)
     filename = f"incident_{incident_id}_postmortem.json"
+    payload = json.dumps(report_data, ensure_ascii=False).encode("utf-8")
 
-    return JSONResponse(
-        content=report_data,
+    range_header = request.headers.get("range")
+    range_info = parse_range_header(range_header, len(payload)) if range_header else None
+    chunk, send_len, content_range = apply_range(payload, range_info)
+    resp_status = status.HTTP_206_PARTIAL_CONTENT if range_info else status.HTTP_200_OK
+
+    return Response(
+        content=chunk,
+        status_code=resp_status,
+        media_type="application/json; charset=utf-8",
         headers={
-            "Content-Disposition": f"attachment; filename={filename}"
+            "Content-Disposition": f"attachment; filename={filename}",
+            "Accept-Ranges": "bytes",
+            "Content-Length": str(send_len),
+            "Content-Range": content_range,
         }
     )
 

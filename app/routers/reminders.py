@@ -1,4 +1,4 @@
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Body, status
 from sqlalchemy.orm import Session
 from typing import List, Optional
 from datetime import datetime, timedelta
@@ -11,12 +11,46 @@ from app import models, schemas
 router = APIRouter(tags=["催办提醒"])
 
 
-def _calculate_backoff(retry_count: int, base_seconds: int = None) -> int:
+def _calculate_backoff(
+    retry_count: int,
+    base_seconds: int = None,
+    adaptive_factor: int = 1,
+) -> int:
     base = base_seconds or settings.REMINDER_BACKOFF_BASE
     max_attempts = settings.REMINDER_BACKOFF_MAX_ATTEMPTS
     if retry_count >= max_attempts:
-        return base * (2 ** (max_attempts - 1))
-    return base * (2 ** retry_count)
+        exponential = base * (2 ** (max_attempts - 1))
+    else:
+        exponential = base * (2 ** retry_count)
+    if settings.REMINDER_ADAPTIVE_ENABLED:
+        scaled = int(exponential * adaptive_factor)
+        scaled = max(settings.REMINDER_ADAPTIVE_MIN_BACKOFF, scaled)
+        scaled = min(settings.REMINDER_ADAPTIVE_MAX_BACKOFF, scaled)
+        return scaled
+    return exponential
+
+
+def _compute_user_adaptive_factor(db: Session, user_id: int) -> int:
+    if not settings.REMINDER_ADAPTIVE_ENABLED:
+        return 1
+    window_start = datetime.utcnow() - timedelta(days=settings.REMINDER_ADAPTIVE_WINDOW_DAYS)
+    reminders_in_window = db.query(models.Reminder).filter(
+        models.Reminder.user_id == user_id,
+        models.Reminder.created_at >= window_start,
+        models.Reminder.is_sent == True
+    ).all()
+    if not reminders_in_window:
+        return 1
+    total = len(reminders_in_window)
+    acknowledged = sum(1 for r in reminders_in_window if r.acknowledged)
+    if total == 0:
+        return 1
+    response_rate = acknowledged / total
+    if response_rate >= settings.REMINDER_ADAPTIVE_HIGH_RATE:
+        return 0.5
+    elif response_rate <= settings.REMINDER_ADAPTIVE_LOW_RATE:
+        return 2
+    return 1
 
 
 def _can_send_reminder(
@@ -31,7 +65,7 @@ def _can_send_reminder(
         models.Reminder.incident_id == incident_id,
         models.Reminder.user_id == user_id,
         models.Reminder.reminder_type == reminder_type,
-        models.Reminder.scheduled_at > datetime.utcnow() - timedelta(hours=1)
+        models.Reminder.scheduled_at > datetime.utcnow() - timedelta(hours=24)
     )
     if related_entity_id is not None:
         recent = recent.filter(models.Reminder.related_entity_id == related_entity_id)
@@ -42,8 +76,14 @@ def _can_send_reminder(
     if not last_reminder:
         return True
 
+    if last_reminder.is_sent and last_reminder.acknowledged:
+        return True
+
     if last_reminder.is_sent:
-        backoff = _calculate_backoff(last_reminder.retry_count)
+        adaptive_factor = last_reminder.adaptive_factor or 1
+        backoff = _calculate_backoff(last_reminder.retry_count, adaptive_factor=adaptive_factor)
+        if last_reminder.sent_at is None:
+            return True
         return (datetime.utcnow() - last_reminder.sent_at).total_seconds() >= backoff
     return False
 
@@ -52,6 +92,7 @@ def _can_send_reminder(
 async def list_reminders(
     incident_id: int,
     is_sent: Optional[bool] = None,
+    acknowledged: Optional[bool] = None,
     db: Session = Depends(get_db),
     current_user: models.User = Depends(get_current_user)
 ):
@@ -65,6 +106,8 @@ async def list_reminders(
     query = db.query(models.Reminder).filter(models.Reminder.incident_id == incident_id)
     if is_sent is not None:
         query = query.filter(models.Reminder.is_sent == is_sent)
+    if acknowledged is not None:
+        query = query.filter(models.Reminder.acknowledged == acknowledged)
 
     return query.order_by(models.Reminder.scheduled_at.desc()).all()
 
@@ -91,6 +134,8 @@ async def create_reminder(
                 detail="User not found"
             )
 
+        adaptive_factor = _compute_user_adaptive_factor(db, reminder.user_id)
+
         db_reminder = models.Reminder(
             incident_id=incident_id,
             user_id=reminder.user_id,
@@ -99,7 +144,8 @@ async def create_reminder(
             scheduled_at=reminder.scheduled_at,
             related_entity_id=reminder.related_entity_id,
             related_entity_type=reminder.related_entity_type,
-            backoff_seconds=settings.REMINDER_BACKOFF_BASE
+            backoff_seconds=settings.REMINDER_BACKOFF_BASE,
+            adaptive_factor=adaptive_factor
         )
         db.add(db_reminder)
         db.commit()
@@ -179,7 +225,11 @@ async def send_reminder(
                 )
 
             reminder.retry_count += 1
-            reminder.backoff_seconds = _calculate_backoff(reminder.retry_count)
+            adaptive_factor = _compute_user_adaptive_factor(db, reminder.user_id)
+            reminder.adaptive_factor = adaptive_factor
+            reminder.backoff_seconds = _calculate_backoff(
+                reminder.retry_count, adaptive_factor=adaptive_factor
+            )
             reminder.scheduled_at = datetime.utcnow() + timedelta(seconds=reminder.backoff_seconds)
             reminder.is_sent = False
             reminder.sent_at = None
@@ -203,6 +253,101 @@ async def send_reminder(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail=f"发送提醒失败: {str(e)}"
         )
+
+
+@router.post("/reminders/{reminder_id}/acknowledge", response_model=schemas.ReminderResponse)
+async def acknowledge_reminder(
+    reminder_id: int,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(get_current_user)
+):
+    try:
+        reminder = db.query(models.Reminder).filter(models.Reminder.id == reminder_id).first()
+        if not reminder:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Reminder not found"
+            )
+        if reminder.user_id != current_user.id and current_user.role.value != "admin":
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="只能确认自己的提醒"
+            )
+        if not reminder.is_sent:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="提醒尚未发送，无需确认"
+            )
+        if reminder.acknowledged:
+            return reminder
+
+        reminder.acknowledged = True
+        reminder.acknowledged_at = datetime.utcnow()
+        reminder.acknowledged_by = current_user.id
+        if reminder.sent_at:
+            response_delta = (reminder.acknowledged_at - reminder.sent_at).total_seconds()
+            reminder.response_time_seconds = int(response_delta)
+
+        db.flush()
+        db.commit()
+        db.refresh(reminder)
+        return reminder
+    except HTTPException:
+        db.rollback()
+        raise
+    except Exception as e:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"确认提醒失败: {str(e)}"
+        )
+
+
+@router.get("/reminders/{user_id}/adaptive-stats")
+async def get_user_adaptive_stats(
+    user_id: int,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(get_current_user)
+):
+    if current_user.id != user_id and current_user.role.value != "admin":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="只能查看自己或管理员可查看全部"
+        )
+    window_start = datetime.utcnow() - timedelta(days=settings.REMINDER_ADAPTIVE_WINDOW_DAYS)
+    reminders = db.query(models.Reminder).filter(
+        models.Reminder.user_id == user_id,
+        models.Reminder.created_at >= window_start,
+        models.Reminder.is_sent == True
+    ).all()
+    total = len(reminders)
+    acknowledged = sum(1 for r in reminders if r.acknowledged)
+    response_rate = (acknowledged / total) if total > 0 else 0
+    avg_response = None
+    if acknowledged > 0:
+        total_resp = sum(r.response_time_seconds for r in reminders if r.response_time_seconds)
+        ack_with_resp = sum(1 for r in reminders if r.response_time_seconds)
+        if ack_with_resp > 0:
+            avg_response = total_resp / ack_with_resp
+
+    current_factor = _compute_user_adaptive_factor(db, user_id)
+    sample_backoff = _calculate_backoff(0, adaptive_factor=current_factor)
+
+    return {
+        "user_id": user_id,
+        "adaptive_enabled": settings.REMINDER_ADAPTIVE_ENABLED,
+        "window_days": settings.REMINDER_ADAPTIVE_WINDOW_DAYS,
+        "total_reminders_sent": total,
+        "acknowledged": acknowledged,
+        "response_rate": round(response_rate, 4),
+        "average_response_time_seconds": round(avg_response, 1) if avg_response else None,
+        "current_adaptive_factor": current_factor,
+        "sample_backoff_seconds": sample_backoff,
+        "thresholds": {
+            "high_response_rate": settings.REMINDER_ADAPTIVE_HIGH_RATE,
+            "low_response_rate": settings.REMINDER_ADAPTIVE_LOW_RATE
+        }
+    }
 
 
 @router.post("/incidents/{incident_id}/reminders/auto-generate", response_model=List[schemas.ReminderResponse])
@@ -230,13 +375,15 @@ async def auto_generate_reminders(
 
         if incident.status in [models.IncidentStatus.OPEN, models.IncidentStatus.IN_PROGRESS]:
             if _can_send_reminder(db, incident_id, incident.creator_id, "progress"):
+                adaptive_factor = _compute_user_adaptive_factor(db, incident.creator_id)
                 reminder_24h = models.Reminder(
                     incident_id=incident_id,
                     user_id=incident.creator_id,
                     message=f"事故「{incident.title}」已超过24小时未关闭，请及时跟进处理。",
                     reminder_type="progress",
                     scheduled_at=now + timedelta(hours=24),
-                    backoff_seconds=settings.REMINDER_BACKOFF_BASE
+                    backoff_seconds=settings.REMINDER_BACKOFF_BASE,
+                    adaptive_factor=adaptive_factor
                 )
                 reminders.append(reminder_24h)
                 db.add(reminder_24h)
@@ -264,6 +411,7 @@ async def auto_generate_reminders(
                     if reminder_time < now:
                         reminder_time = now + timedelta(hours=1)
 
+                    adaptive_factor = _compute_user_adaptive_factor(db, action.assignee_id)
                     due_reminder = models.Reminder(
                         incident_id=incident_id,
                         user_id=action.assignee_id,
@@ -272,7 +420,8 @@ async def auto_generate_reminders(
                         scheduled_at=reminder_time,
                         related_entity_id=action.id,
                         related_entity_type="action_item",
-                        backoff_seconds=settings.REMINDER_BACKOFF_BASE
+                        backoff_seconds=settings.REMINDER_BACKOFF_BASE,
+                        adaptive_factor=adaptive_factor
                     )
                     reminders.append(due_reminder)
                     db.add(due_reminder)
@@ -323,10 +472,11 @@ async def urge_incident(
             ).order_by(models.Reminder.sent_at.desc()).first()
 
             if last_sent:
-                backoff = _calculate_backoff(last_sent.retry_count)
+                adaptive_factor = last_sent.adaptive_factor or 1
+                backoff = _calculate_backoff(last_sent.retry_count, adaptive_factor=adaptive_factor)
                 raise HTTPException(
                     status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-                    detail=f"催办提醒过于频繁，请在 {backoff} 秒后再试"
+                    detail=f"催办提醒过于频繁，请在 {backoff} 秒后再试（自适应系数 {adaptive_factor}）"
                 )
 
         last_urge = db.query(models.Reminder).filter(
@@ -337,6 +487,7 @@ async def urge_incident(
         ).order_by(models.Reminder.sent_at.desc()).first()
 
         retry_count = last_urge.retry_count + 1 if last_urge else 0
+        adaptive_factor = _compute_user_adaptive_factor(db, incident.creator_id)
 
         db_reminder = models.Reminder(
             incident_id=incident_id,
@@ -347,7 +498,8 @@ async def urge_incident(
             is_sent=True,
             sent_at=datetime.utcnow(),
             retry_count=retry_count,
-            backoff_seconds=_calculate_backoff(retry_count)
+            backoff_seconds=_calculate_backoff(retry_count, adaptive_factor=adaptive_factor),
+            adaptive_factor=adaptive_factor
         )
         db.add(db_reminder)
         db.commit()
@@ -368,16 +520,40 @@ async def urge_incident(
 async def get_backoff_info():
     max_attempts = settings.REMINDER_BACKOFF_MAX_ATTEMPTS
     base = settings.REMINDER_BACKOFF_BASE
-    schedule = []
+
+    schedules = {
+        "standard": [],
+        "accelerated": [],
+        "relaxed": []
+    }
     for i in range(max_attempts + 1):
-        seconds = _calculate_backoff(i, base)
-        schedule.append({
+        seconds_std = _calculate_backoff(i, base, adaptive_factor=1)
+        schedules["standard"].append({
             "retry_attempt": i,
-            "backoff_seconds": seconds,
-            "backoff_hours": round(seconds / 3600, 2)
+            "backoff_seconds": seconds_std,
+            "backoff_hours": round(seconds_std / 3600, 2)
         })
+        seconds_fast = _calculate_backoff(i, base, adaptive_factor=0.5)
+        schedules["accelerated"].append({
+            "retry_attempt": i,
+            "backoff_seconds": seconds_fast,
+            "backoff_hours": round(seconds_fast / 3600, 2)
+        })
+        seconds_slow = _calculate_backoff(i, base, adaptive_factor=2)
+        schedules["relaxed"].append({
+            "retry_attempt": i,
+            "backoff_seconds": seconds_slow,
+            "backoff_hours": round(seconds_slow / 3600, 2)
+        })
+
     return {
+        "adaptive_enabled": settings.REMINDER_ADAPTIVE_ENABLED,
         "base_seconds": base,
         "max_attempts": max_attempts,
-        "schedule": schedule
+        "adaptive_window_days": settings.REMINDER_ADAPTIVE_WINDOW_DAYS,
+        "min_backoff_seconds": settings.REMINDER_ADAPTIVE_MIN_BACKOFF,
+        "max_backoff_seconds": settings.REMINDER_ADAPTIVE_MAX_BACKOFF,
+        "high_response_rate_threshold": settings.REMINDER_ADAPTIVE_HIGH_RATE,
+        "low_response_rate_threshold": settings.REMINDER_ADAPTIVE_LOW_RATE,
+        "schedules": schedules
     }
