@@ -82,6 +82,8 @@ class Token(BaseModel):
 
 class LoginResponse(Token):
     user: UserResponse
+    device_id: Optional[str] = None
+    device_name: Optional[str] = None
 
 
 class TokenData(BaseModel):
@@ -227,7 +229,7 @@ class ReminderResponse(ReminderBase):
     acknowledged_at: Optional[datetime] = None
     acknowledged_by: Optional[int] = None
     response_time_seconds: Optional[int] = None
-    adaptive_factor: int = 1
+    adaptive_factor: float = 1.0
     created_at: datetime
 
     class Config:
@@ -370,3 +372,27 @@ class SimilarIncidentResult(BaseModel):
     similarity_score: float
     common_tags: List[str]
     detail: Optional[SimilarityDetail] = None
+
+
+class AuditLogResponse(BaseModel):
+    id: int
+    actor_id: int
+    actor_username: Optional[str] = None
+    action: str
+    target_type: Optional[str] = None
+    target_id: Optional[int] = None
+    detail: Optional[str] = None
+    client_ip: Optional[str] = None
+    user_agent: Optional[str] = None
+    success: bool
+    created_at: datetime
+
+    class Config:
+        from_attributes = True
+
+
+class AuditLogListResponse(BaseModel):
+    total: int
+    page: int
+    page_size: int
+    items: List[AuditLogResponse]

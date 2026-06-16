@@ -29,6 +29,11 @@ class Settings(BaseModel):
     SLA_ESCALATION_LEVEL2_HOURS: int = int(os.environ.get("SLA_ESCALATION_LEVEL2_HOURS", "72"))
     SLA_ESCALATION_LEVEL3_HOURS: int = int(os.environ.get("SLA_ESCALATION_LEVEL3_HOURS", "168"))
     SLA_AUTO_ESCALATE: bool = os.environ.get("SLA_AUTO_ESCALATE", "true").lower() == "true"
+    EXPORT_TEMP_DIR: str = os.environ.get("EXPORT_TEMP_DIR", "./export_temp")
+    EXPORT_TEMP_MAX_AGE_HOURS: int = int(os.environ.get("EXPORT_TEMP_MAX_AGE_HOURS", "24"))
+    EXPORT_LARGE_FILE_THRESHOLD_BYTES: int = int(os.environ.get("EXPORT_LARGE_FILE_THRESHOLD_BYTES", "10485760"))
+    REMINDER_EMA_ALPHA: float = float(os.environ.get("REMINDER_EMA_ALPHA", "0.3"))
+    SIMILARITY_LSA_DIMENSIONS: int = int(os.environ.get("SIMILARITY_LSA_DIMENSIONS", "100"))
 
 
 settings = Settings()

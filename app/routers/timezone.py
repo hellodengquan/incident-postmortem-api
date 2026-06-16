@@ -4,7 +4,7 @@ from typing import Optional
 
 from app.database import get_db
 from app.auth import get_current_user
-from app.utils.timezone import get_dst_info, is_dst, next_dst_transition, get_offset_minutes
+from app.utils.timezone import get_dst_info, is_dst, next_dst_transition, get_offset_minutes, get_timezone_implementation
 from app.config import settings
 from app import models
 
@@ -21,6 +21,7 @@ async def timezone_info(
     transition = next_dst_transition(tz)
     return {
         "timezone": tz,
+        "implementation": get_timezone_implementation(),
         **info,
         "offset_minutes": get_offset_minutes(tz),
         "next_dst_transition": {

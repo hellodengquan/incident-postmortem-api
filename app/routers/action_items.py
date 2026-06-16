@@ -65,8 +65,45 @@ def _check_and_apply_sla_escalation(db: Session, action_item: models.ActionItem,
                 old_value=f"level_{current_level - 1}",
                 new_value=f"level_{current_level} | SLA auto-escalation"
             )
+            _create_sla_escalation_reminder(db, action_item, current_level)
             escalated += 1
     return escalated
+
+
+SLA_LEVEL_MESSAGES = {
+    1: "【SLA L1】改进措施已超期 24 小时，请立即处理！",
+    2: "【SLA L2】改进措施已超期 72 小时，升级至二级，请负责人关注！",
+    3: "【SLA L3】改进措施已超期 168 小时，严重超时，升级至最高级！",
+}
+
+SLA_LEVEL_URGENCY = {
+    1: "standard",
+    2: "accelerated",
+    3: "accelerated",
+}
+
+
+def _create_sla_escalation_reminder(db: Session, action_item: models.ActionItem,
+                                    level: int) -> Optional[models.Reminder]:
+    if not action_item.assignee_id:
+        return None
+    message = SLA_LEVEL_MESSAGES.get(
+        level,
+        f"【SLA L{level}】改进措施超时升级，请尽快处理！"
+    )
+    reminder = models.Reminder(
+        incident_id=action_item.incident_id,
+        user_id=action_item.assignee_id,
+        message=message,
+        reminder_type="sla_escalation",
+        scheduled_at=datetime.utcnow(),
+        related_entity_id=action_item.id,
+        related_entity_type="action_item",
+        backoff_seconds=settings.REMINDER_BACKOFF_BASE,
+    )
+    db.add(reminder)
+    db.flush()
+    return reminder
 
 
 @router.get("", response_model=List[schemas.ActionItemResponse])
@@ -701,11 +738,65 @@ async def run_sla_escalation(
             "escalated_items": escalated_items,
         }
     except HTTPException:
-        db.rollback()
         raise
     except Exception as e:
         db.rollback()
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"执行SLA升级失败: {str(e)}"
+            detail=f"SLA升级失败: {str(e)}"
         )
+
+
+@router.get("/sla/alert-channels")
+async def get_sla_alert_channels(
+    incident_id: int,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(get_current_user)
+):
+    incident = db.query(models.Incident).filter(models.Incident.id == incident_id).first()
+    if not incident:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Incident not found"
+        )
+    channels = []
+    for level in [1, 2, 3]:
+        hours = getattr(settings, f"SLA_ESCALATION_LEVEL{level}_HOURS", 0)
+        channels.append({
+            "level": level,
+            "threshold_hours": hours,
+            "message": SLA_LEVEL_MESSAGES.get(level, f"SLA L{level} 升级告警"),
+            "reminder_type": "sla_escalation",
+            "urgency": SLA_LEVEL_URGENCY.get(level, "standard"),
+            "backoff_seconds": settings.REMINDER_BACKOFF_BASE,
+            "max_attempts": settings.REMINDER_BACKOFF_MAX_ATTEMPTS,
+        })
+
+    items = db.query(models.ActionItem).filter(
+        models.ActionItem.incident_id == incident_id
+    ).all()
+    sla_reminders = db.query(models.Reminder).filter(
+        models.Reminder.incident_id == incident_id,
+        models.Reminder.reminder_type == "sla_escalation"
+    ).order_by(models.Reminder.created_at.desc()).all()
+
+    return {
+        "incident_id": incident_id,
+        "channels": channels,
+        "escalation_stats": {
+            "total_action_items": len(items),
+            "items_escalated": sum(1 for i in items if (i.escalation_level or 0) > 0),
+            "total_sla_reminders_sent": len(sla_reminders),
+            "latest_reminders": [
+                {
+                    "id": r.id,
+                    "action_item_id": r.related_entity_id,
+                    "level": None,
+                    "message": r.message,
+                    "sent_at": r.sent_at.isoformat() if r.sent_at else None,
+                    "acknowledged": r.acknowledged,
+                }
+                for r in sla_reminders[:5]
+            ]
+        }
+    }

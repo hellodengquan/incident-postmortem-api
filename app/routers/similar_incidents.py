@@ -1,11 +1,11 @@
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy.orm import Session
-from typing import List
+from typing import List, Optional
 
 from app.database import get_db
 from app.auth import get_current_user, require_role
 from app.config import settings
-from app.utils.similarity import semantic_similarity, combine_similarity
+from app.utils.similarity import semantic_similarity, semantic_similarity_lsa, combine_similarity
 from app import models, schemas
 
 router = APIRouter(tags=["相似事故关联"])
@@ -118,6 +118,8 @@ async def find_similar_incidents(
     limit: int = Query(10, ge=1, le=50),
     min_similarity: float = Query(None, ge=0.0, le=1.0, description="最小相似度阈值，默认使用配置"),
     use_semantic: bool = Query(None, description="是否启用语义聚类（TF-IDF），默认读取配置"),
+    use_lsa: bool = Query(False, description="是否启用 LSA 降维"),
+    lsa_dimensions: int = Query(None, description="LSA 降维维度，默认读取配置"),
     db: Session = Depends(get_db),
     current_user: models.User = Depends(get_current_user)
 ):
@@ -130,6 +132,7 @@ async def find_similar_incidents(
 
     threshold = min_similarity if min_similarity is not None else settings.SIMILARITY_THRESHOLD
     use_sem = use_semantic if use_semantic is not None else settings.SIMILARITY_USE_SEMANTIC
+    lsa_dims = lsa_dimensions if lsa_dimensions else settings.SIMILARITY_LSA_DIMENSIONS
 
     current_tags = db.query(models.IncidentTag).filter(
         models.IncidentTag.incident_id == incident_id
@@ -173,9 +176,14 @@ async def find_similar_incidents(
         semantic_score = 0.0
         if use_sem:
             other_combined = corpus_texts[idx] if idx < len(corpus_texts) else ""
-            semantic_score = semantic_similarity(
-                current_combined, other_combined, corpus_texts + [current_combined]
-            )
+            if use_lsa and len(corpus_texts) >= 3:
+                semantic_score = semantic_similarity_lsa(
+                    current_combined, other_combined, corpus_texts, n_components=lsa_dims
+                )
+            else:
+                semantic_score = semantic_similarity(
+                    current_combined, other_combined, corpus_texts + [current_combined]
+                )
         else:
             if other_incident.root_cause and incident.root_cause:
                 semantic_score = _calculate_text_similarity(
@@ -220,6 +228,11 @@ async def get_similarity_config():
             "team": 0.15,
             "severity": 0.05,
             "semantic": 0.5
+        },
+        "lsa": {
+            "default_dimensions": settings.SIMILARITY_LSA_DIMENSIONS,
+            "enabled": True,
+            "description": "潜在语义分析 (LSA) - 基于协方差矩阵的特征值分解，将高维 TF-IDF 向量投影到低维潜在语义空间"
         }
     }
 

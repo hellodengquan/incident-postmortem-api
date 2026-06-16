@@ -13,6 +13,7 @@ from app.database import get_db
 from app import models, schemas
 
 oauth2_scheme = OAuth2PasswordBearer(tokenUrl=f"{settings.API_V1_STR}/auth/login")
+TOKEN_CLOCK_SKEW_SECONDS = 5
 
 
 def verify_password(plain_password: str, hashed_password: str) -> bool:
@@ -119,7 +120,15 @@ async def get_current_user(
             detail="Inactive user"
         )
     if user.last_password_change_at is not None:
-        if token_pwd_iat is None or user.last_password_change_at.timestamp() > token_pwd_iat + 1:
+        if token_pwd_iat is None:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="密码已变更，请重新登录",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+        user_pwd_ts = user.last_password_change_at.timestamp()
+        token_pwd_ts = float(token_pwd_iat)
+        if user_pwd_ts > token_pwd_ts + TOKEN_CLOCK_SKEW_SECONDS + 1:
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
                 detail="密码已变更，请重新登录",
@@ -187,7 +196,11 @@ def validate_refresh_token(db: Session, token: str) -> Optional[models.User]:
         return None
     token_pwd_iat = payload.get("pwd_iat")
     if user.last_password_change_at is not None:
-        if token_pwd_iat is None or user.last_password_change_at.timestamp() > token_pwd_iat + 1:
+        if token_pwd_iat is None:
+            return None
+        user_pwd_ts = user.last_password_change_at.timestamp()
+        token_pwd_ts = float(token_pwd_iat)
+        if user_pwd_ts > token_pwd_ts + TOKEN_CLOCK_SKEW_SECONDS + 1:
             return None
     db_token = db.query(models.RefreshToken).filter(
         models.RefreshToken.token == token,
@@ -204,14 +217,18 @@ def store_refresh_token(
     db: Session,
     user_id: int,
     refresh_token: str,
-    expires_days: int = None
+    expires_days: int = None,
+    device_id: str = None,
+    device_name: str = None,
 ) -> models.RefreshToken:
     if expires_days is None:
         expires_days = settings.REFRESH_TOKEN_EXPIRE_DAYS
     db_token = models.RefreshToken(
         user_id=user_id,
         token=refresh_token,
-        expires_at=datetime.utcnow() + timedelta(days=expires_days)
+        expires_at=datetime.utcnow() + timedelta(days=expires_days),
+        device_id=device_id,
+        device_name=device_name,
     )
     db.add(db_token)
     db.flush()
@@ -228,8 +245,33 @@ def revoke_all_refresh_tokens(db: Session, user_id: int, revoked_by_id: int = No
         "revoked_at": now,
         "revoked_by": revoked_by_id,
     }, synchronize_session=False)
-    db.flush()
     return updated
+
+
+def log_audit(
+    db: Session,
+    actor_id: int,
+    action: str,
+    target_type: str = None,
+    target_id: int = None,
+    detail: str = None,
+    client_ip: str = None,
+    user_agent: str = None,
+    success: bool = True,
+) -> models.AuditLog:
+    log = models.AuditLog(
+        actor_id=actor_id,
+        action=action,
+        target_type=target_type,
+        target_id=target_id,
+        detail=detail,
+        client_ip=client_ip,
+        user_agent=user_agent,
+        success=success,
+    )
+    db.add(log)
+    db.flush()
+    return log
 
 
 def revoke_single_refresh_token(db: Session, token_id: int, revoked_by_id: int = None) -> bool:
@@ -241,6 +283,21 @@ def revoke_single_refresh_token(db: Session, token_id: int, revoked_by_id: int =
     db_token.revoked_by = revoked_by_id
     db.flush()
     return True
+
+
+def revoke_device_refresh_tokens(db: Session, user_id: int, device_id: str,
+                                 revoked_by_id: int = None) -> int:
+    now = datetime.utcnow()
+    updated = db.query(models.RefreshToken).filter(
+        models.RefreshToken.user_id == user_id,
+        models.RefreshToken.device_id == device_id,
+        models.RefreshToken.is_revoked == False
+    ).update({
+        "is_revoked": True,
+        "revoked_at": now,
+        "revoked_by": revoked_by_id,
+    }, synchronize_session=False)
+    return updated
 
 
 def update_token_last_used(db: Session, token: str, client_ip: str = None, user_agent: str = None) -> None:

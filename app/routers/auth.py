@@ -1,4 +1,4 @@
-from fastapi import APIRouter, Depends, HTTPException, status, Body, Request
+from fastapi import APIRouter, Depends, HTTPException, status, Body, Request, Header
 from fastapi.security import OAuth2PasswordRequestForm
 from datetime import timedelta
 from sqlalchemy.orm import Session
@@ -17,8 +17,10 @@ from app.auth import (
     store_refresh_token,
     revoke_all_refresh_tokens,
     revoke_single_refresh_token,
+    revoke_device_refresh_tokens,
     validate_refresh_token,
     update_token_last_used,
+    log_audit,
 )
 from app.config import settings
 from app import schemas, models
@@ -29,7 +31,10 @@ router = APIRouter(prefix="/auth", tags=["认证"])
 
 @router.post("/login", response_model=schemas.LoginResponse)
 async def login(
+    request: Request,
     form_data: OAuth2PasswordRequestForm = Depends(),
+    x_device_id: Optional[str] = Header(None),
+    x_device_name: Optional[str] = Header(None),
     db: Session = Depends(get_db)
 ):
     user = authenticate_user(db, form_data.username, form_data.password)
@@ -54,7 +59,9 @@ async def login(
         data={"sub": user.username},
         password_changed_at=user.last_password_change_at,
     )
-    store_refresh_token(db, user.id, refresh_token)
+    client_ip = request.client.host if request.client else None
+    user_agent = request.headers.get("user-agent")
+    store_refresh_token(db, user.id, refresh_token, device_id=x_device_id, device_name=x_device_name)
     db.commit()
 
     must_change = (
@@ -68,7 +75,9 @@ async def login(
         refresh_token=refresh_token,
         expires_in=settings.ACCESS_TOKEN_EXPIRE_MINUTES * 60,
         must_change_password=must_change,
-        user=user
+        user=user,
+        device_id=x_device_id,
+        device_name=x_device_name,
     )
 
 
@@ -173,6 +182,8 @@ async def list_sessions(
         result.append({
             "id": t.id,
             "user_id": t.user_id,
+            "device_id": t.device_id,
+            "device_name": t.device_name,
             "created_at": t.created_at,
             "expires_at": t.expires_at,
             "last_used_at": t.last_used_at,
@@ -187,6 +198,30 @@ async def list_sessions(
         "total_sessions": len(tokens),
         "active_sessions": sum(1 for t in tokens if not t.is_revoked),
         "sessions": result
+    }
+
+
+@router.post("/devices/{device_id}/revoke")
+async def revoke_device_sessions(
+    device_id: str,
+    user_id: Optional[int] = None,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(get_current_user)
+):
+    target_user_id = user_id or current_user.id
+    if target_user_id != current_user.id:
+        if current_user.role.value != "admin":
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="只有管理员可以吊销其他用户的设备会话"
+            )
+    count = revoke_device_refresh_tokens(db, target_user_id, device_id, current_user.id)
+    db.commit()
+    return {
+        "message": f"设备 {device_id} 会话已吊销",
+        "user_id": target_user_id,
+        "device_id": device_id,
+        "revoked_sessions": count
     }
 
 
@@ -216,7 +251,9 @@ async def revoke_session(
 
 @router.post("/users/{user_id}/kick")
 async def kick_user_sessions(
+    request: Request,
     user_id: int,
+    reason: str = Body("管理员强制下线", embed=True),
     db: Session = Depends(get_db),
     current_user: models.User = Depends(get_current_user)
 ):
@@ -231,13 +268,75 @@ async def kick_user_sessions(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="User not found"
         )
+    if target.role.value == "admin" and current_user.id != user_id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="不能踢其他管理员下线"
+        )
     count = revoke_all_refresh_tokens(db, user_id, current_user.id)
+    db.flush()
+
+    target.last_password_change_at = datetime.utcnow()
+    db.flush()
+
+    client_ip = request.client.host if request.client else None
+    user_agent = request.headers.get("user-agent")
+    log_audit(
+        db=db,
+        actor_id=current_user.id,
+        action="kick_user",
+        target_type="user",
+        target_id=user_id,
+        detail=f"Kicked user {target.username}, revoked {count} sessions. Reason: {reason}",
+        client_ip=client_ip,
+        user_agent=user_agent,
+        success=True,
+    )
     db.commit()
     return {
         "message": f"用户 {target.username} 已被强制下线，共吊销 {count} 个会话",
         "user_id": user_id,
         "username": target.username,
         "revoked_sessions": count
+    }
+
+
+@router.get("/audit-logs", response_model=schemas.AuditLogListResponse)
+async def list_audit_logs(
+    page: int = 1,
+    page_size: int = 50,
+    action: Optional[str] = None,
+    actor_id: Optional[int] = None,
+    target_type: Optional[str] = None,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(get_current_user)
+):
+    if current_user.role.value != "admin":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="只有管理员可以查看审计日志"
+        )
+    q = db.query(models.AuditLog)
+    if action:
+        q = q.filter(models.AuditLog.action == action)
+    if actor_id:
+        q = q.filter(models.AuditLog.actor_id == actor_id)
+    if target_type:
+        q = q.filter(models.AuditLog.target_type == target_type)
+    total = q.count()
+    items = q.order_by(models.AuditLog.created_at.desc()).offset((page - 1) * page_size).limit(page_size).all()
+
+    result = []
+    for item in items:
+        item_dict = {c.name: getattr(item, c.name) for c in item.__table__.columns}
+        if item.actor:
+            item_dict["actor_username"] = item.actor.username
+        result.append(item_dict)
+    return {
+        "total": total,
+        "page": page,
+        "page_size": page_size,
+        "items": result
     }
 
 

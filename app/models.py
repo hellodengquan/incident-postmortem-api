@@ -68,6 +68,8 @@ class RefreshToken(Base):
     id = Column(Integer, primary_key=True, index=True)
     user_id = Column(Integer, ForeignKey("users.id"), nullable=False)
     token = Column(String(512), unique=True, index=True, nullable=False)
+    device_id = Column(String(128), index=True)
+    device_name = Column(String(200))
     expires_at = Column(DateTime(timezone=True), nullable=False)
     is_revoked = Column(Boolean, default=False)
     revoked_at = Column(DateTime(timezone=True))
@@ -257,5 +259,23 @@ class IncidentRelation(Base):
 
     incident = relationship("Incident", foreign_keys=[incident_id], back_populates="related_incidents")
     related_incident = relationship("Incident", foreign_keys=[related_incident_id])
+
+    created_at = Column(DateTime(timezone=True), server_default=func.now())
+
+
+class AuditLog(Base):
+    __tablename__ = "audit_logs"
+
+    id = Column(Integer, primary_key=True, index=True)
+    actor_id = Column(Integer, ForeignKey("users.id"), nullable=False)
+    action = Column(String(100), nullable=False)
+    target_type = Column(String(50))
+    target_id = Column(Integer)
+    detail = Column(Text)
+    client_ip = Column(String(100))
+    user_agent = Column(String(500))
+    success = Column(Boolean, default=True)
+
+    actor = relationship("User", foreign_keys=[actor_id])
 
     created_at = Column(DateTime(timezone=True), server_default=func.now())

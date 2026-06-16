@@ -1,5 +1,5 @@
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
-from fastapi.responses import JSONResponse, Response, StreamingResponse
+from fastapi.responses import JSONResponse, Response, StreamingResponse, FileResponse
 from sqlalchemy.orm import Session
 from datetime import datetime
 from typing import Optional, Generator, Tuple
@@ -7,8 +7,15 @@ import json
 import re
 
 from app.database import get_db
-from app.auth import get_current_user
+from app.auth import get_current_user, require_role, log_audit
 from app.utils.timezone import format_datetime_local
+from app.utils.export_cleanup import (
+    create_temp_file,
+    cleanup_old_temp_files,
+    list_temp_files,
+    get_temp_file,
+)
+from app.config import settings
 from app import models, schemas
 
 router = APIRouter(tags=["报告导出"])
@@ -463,3 +470,84 @@ async def preview_report(
         }
     else:
         return generate_json_report(incident, use_local_tz)
+
+
+@router.get("/export/temp-files")
+async def list_export_temp_files(
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(require_role(["admin"]))
+):
+    files = list_temp_files()
+    return {
+        "temp_dir": settings.EXPORT_TEMP_DIR,
+        "max_age_hours": settings.EXPORT_TEMP_MAX_AGE_HOURS,
+        "large_file_threshold_bytes": settings.EXPORT_LARGE_FILE_THRESHOLD_BYTES,
+        "total_files": len(files),
+        "total_size_bytes": sum(f["size_bytes"] for f in files),
+        "files": files,
+    }
+
+
+@router.post("/export/cleanup")
+async def cleanup_export_temp_files(
+    max_age_hours: Optional[int] = None,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(require_role(["admin"]))
+):
+    deleted = cleanup_old_temp_files(max_age_hours)
+    log_audit(
+        db=db,
+        actor_id=current_user.id,
+        action="export_cleanup",
+        detail=f"Cleaned up {deleted} temp export files, max_age_hours={max_age_hours or settings.EXPORT_TEMP_MAX_AGE_HOURS}",
+        success=True,
+    )
+    db.commit()
+    return {
+        "message": "清理完成",
+        "deleted_files": deleted,
+        "max_age_hours": max_age_hours or settings.EXPORT_TEMP_MAX_AGE_HOURS,
+    }
+
+
+@router.get("/export/temp/{filename}")
+async def get_temp_export_file(
+    request: Request,
+    filename: str,
+    current_user: models.User = Depends(get_current_user)
+):
+    file_path = get_temp_file(filename)
+    if not file_path:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="File not found"
+        )
+    total_size = file_path.stat().st_size
+    range_header = request.headers.get("range")
+    range_info = parse_range_header(range_header, total_size)
+    content = file_path.read_bytes()
+    chunk, chunk_size, content_range = apply_range(content, range_info)
+
+    media_type = "application/octet-stream"
+    if filename.endswith(".md"):
+        media_type = "text/markdown; charset=utf-8"
+    elif filename.endswith(".json"):
+        media_type = "application/json"
+
+    if range_info:
+        return Response(
+            content=chunk,
+            status_code=status.HTTP_206_PARTIAL_CONTENT,
+            media_type=media_type,
+            headers={
+                "Content-Range": content_range,
+                "Accept-Ranges": "bytes",
+                "Content-Length": str(chunk_size),
+                "Content-Disposition": f"attachment; filename={filename}",
+            }
+        )
+    return FileResponse(
+        path=str(file_path),
+        media_type=media_type,
+        filename=filename,
+    )

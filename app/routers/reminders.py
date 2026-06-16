@@ -14,7 +14,7 @@ router = APIRouter(tags=["催办提醒"])
 def _calculate_backoff(
     retry_count: int,
     base_seconds: int = None,
-    adaptive_factor: int = 1,
+    adaptive_factor: float = 1.0,
 ) -> int:
     base = base_seconds or settings.REMINDER_BACKOFF_BASE
     max_attempts = settings.REMINDER_BACKOFF_MAX_ATTEMPTS
@@ -30,27 +30,37 @@ def _calculate_backoff(
     return exponential
 
 
-def _compute_user_adaptive_factor(db: Session, user_id: int) -> int:
-    if not settings.REMINDER_ADAPTIVE_ENABLED:
-        return 1
+def _compute_ema_response_rate(db: Session, user_id: int) -> float:
+    alpha = settings.REMINDER_EMA_ALPHA
     window_start = datetime.utcnow() - timedelta(days=settings.REMINDER_ADAPTIVE_WINDOW_DAYS)
-    reminders_in_window = db.query(models.Reminder).filter(
+    reminders = db.query(models.Reminder).filter(
         models.Reminder.user_id == user_id,
         models.Reminder.created_at >= window_start,
         models.Reminder.is_sent == True
-    ).all()
-    if not reminders_in_window:
-        return 1
-    total = len(reminders_in_window)
-    acknowledged = sum(1 for r in reminders_in_window if r.acknowledged)
-    if total == 0:
-        return 1
-    response_rate = acknowledged / total
+    ).order_by(models.Reminder.created_at.asc()).all()
+    if not reminders:
+        return 0.5
+    ema = 0.5
+    first = True
+    for r in reminders:
+        val = 1.0 if r.acknowledged else 0.0
+        if first:
+            ema = val
+            first = False
+        else:
+            ema = alpha * val + (1 - alpha) * ema
+    return max(0.0, min(1.0, ema))
+
+
+def _compute_user_adaptive_factor(db: Session, user_id: int) -> float:
+    if not settings.REMINDER_ADAPTIVE_ENABLED:
+        return 1.0
+    response_rate = _compute_ema_response_rate(db, user_id)
     if response_rate >= settings.REMINDER_ADAPTIVE_HIGH_RATE:
         return 0.5
     elif response_rate <= settings.REMINDER_ADAPTIVE_LOW_RATE:
-        return 2
-    return 1
+        return 2.0
+    return 1.0
 
 
 def _can_send_reminder(
@@ -330,6 +340,7 @@ async def get_user_adaptive_stats(
         if ack_with_resp > 0:
             avg_response = total_resp / ack_with_resp
 
+    ema_response_rate = _compute_ema_response_rate(db, user_id)
     current_factor = _compute_user_adaptive_factor(db, user_id)
     sample_backoff = _calculate_backoff(0, adaptive_factor=current_factor)
 
@@ -337,9 +348,11 @@ async def get_user_adaptive_stats(
         "user_id": user_id,
         "adaptive_enabled": settings.REMINDER_ADAPTIVE_ENABLED,
         "window_days": settings.REMINDER_ADAPTIVE_WINDOW_DAYS,
+        "ema_alpha": settings.REMINDER_EMA_ALPHA,
         "total_reminders_sent": total,
         "acknowledged": acknowledged,
-        "response_rate": round(response_rate, 4),
+        "raw_response_rate": round(response_rate, 4),
+        "ema_response_rate": round(ema_response_rate, 4),
         "average_response_time_seconds": round(avg_response, 1) if avg_response else None,
         "current_adaptive_factor": current_factor,
         "sample_backoff_seconds": sample_backoff,
