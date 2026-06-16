@@ -1,27 +1,27 @@
-from fastapi import APIRouter, Depends, HTTPException, status
-from fastapi.responses import JSONResponse, Response
+from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 from sqlalchemy.orm import Session
 from datetime import datetime
+from typing import Optional, Generator
 import json
 
 from app.database import get_db
 from app.auth import get_current_user
+from app.utils.timezone import format_datetime_local
 from app import models, schemas
 
 router = APIRouter(tags=["报告导出"])
 
 
-def format_datetime(dt):
-    if dt:
-        return dt.strftime("%Y-%m-%d %H:%M:%S")
-    return "未设置"
-
-
-def generate_markdown_report(incident: models.Incident) -> str:
+def generate_markdown_report(incident: models.Incident, use_local_tz: bool = True) -> str:
+    tz = incident.timezone if use_local_tz else None
     lines = []
 
     lines.append(f"# 事故复盘报告：{incident.title}")
     lines.append("")
+    if tz:
+        lines.append(f"> 时区: {tz}")
+        lines.append("")
 
     lines.append("## 基本信息")
     lines.append("")
@@ -29,7 +29,7 @@ def generate_markdown_report(incident: models.Incident) -> str:
     lines.append(f"- **状态**: {incident.status.value if hasattr(incident.status, 'value') else incident.status}")
     lines.append(f"- **严重级别**: {incident.severity.value if hasattr(incident.severity, 'value') else incident.severity}")
     lines.append(f"- **责任团队**: {incident.responsible_team}")
-    lines.append(f"- **创建时间**: {format_datetime(incident.created_at)}")
+    lines.append(f"- **创建时间**: {format_datetime_local(incident.created_at, tz)}")
     if incident.creator:
         lines.append(f"- **创建人**: {incident.creator.full_name or incident.creator.username}")
     lines.append("")
@@ -46,11 +46,11 @@ def generate_markdown_report(incident: models.Incident) -> str:
 
     lines.append("## 关键时间节点")
     lines.append("")
-    lines.append(f"- **告警触发时间**: {format_datetime(incident.alert_triggered_at)}")
-    lines.append(f"- **确认响应时间**: {format_datetime(incident.acknowledged_at)}")
-    lines.append(f"- **故障开始时间**: {format_datetime(incident.started_at)}")
-    lines.append(f"- **故障恢复时间**: {format_datetime(incident.resolved_at)}")
-    lines.append(f"- **事故关闭时间**: {format_datetime(incident.closed_at)}")
+    lines.append(f"- **告警触发时间**: {format_datetime_local(incident.alert_triggered_at, tz)}")
+    lines.append(f"- **确认响应时间**: {format_datetime_local(incident.acknowledged_at, tz)}")
+    lines.append(f"- **故障开始时间**: {format_datetime_local(incident.started_at, tz)}")
+    lines.append(f"- **故障恢复时间**: {format_datetime_local(incident.resolved_at, tz)}")
+    lines.append(f"- **事故关闭时间**: {format_datetime_local(incident.closed_at, tz)}")
     lines.append("")
 
     if incident.started_at and incident.resolved_at:
@@ -63,7 +63,7 @@ def generate_markdown_report(incident: models.Incident) -> str:
     lines.append("")
     if incident.timelines:
         for timeline in sorted(incident.timelines, key=lambda t: t.occurred_at):
-            lines.append(f"### {format_datetime(timeline.occurred_at)} - {timeline.event_type}")
+            lines.append(f"### {format_datetime_local(timeline.occurred_at, tz)} - {timeline.event_type}")
             lines.append("")
             lines.append(timeline.description)
             lines.append("")
@@ -93,8 +93,10 @@ def generate_markdown_report(incident: models.Incident) -> str:
             if action.description:
                 lines.append(f"   - 描述: {action.description}")
             if action.due_date:
-                lines.append(f"   - 截止日期: {format_datetime(action.due_date)}")
+                lines.append(f"   - 截止日期: {format_datetime_local(action.due_date, tz)}")
             lines.append(f"   - 优先级: {action.priority}")
+            if action.completed_evidence:
+                lines.append(f"   - 完成证据: {action.completed_evidence}")
             lines.append("")
     else:
         lines.append("暂无改进措施")
@@ -117,12 +119,17 @@ def generate_markdown_report(incident: models.Incident) -> str:
         lines.append("")
 
     lines.append("---")
-    lines.append(f"*报告生成时间: {format_datetime(datetime.utcnow())}*")
+    lines.append(f"*报告生成时间: {format_datetime_local(datetime.utcnow(), tz)}*")
 
     return "\n".join(lines)
 
 
-def generate_json_report(incident: models.Incident) -> dict:
+def generate_json_report(incident: models.Incident, use_local_tz: bool = True) -> dict:
+    tz = incident.timezone if use_local_tz else None
+
+    def fmt(dt):
+        return format_datetime_local(dt, tz) if dt else None
+
     return {
         "id": incident.id,
         "title": incident.title,
@@ -134,12 +141,13 @@ def generate_json_report(incident: models.Incident) -> dict:
         "root_cause": incident.root_cause,
         "summary": incident.summary,
         "lessons_learned": incident.lessons_learned,
+        "timezone": tz,
         "timeline": {
-            "alert_triggered_at": incident.alert_triggered_at.isoformat() if incident.alert_triggered_at else None,
-            "acknowledged_at": incident.acknowledged_at.isoformat() if incident.acknowledged_at else None,
-            "started_at": incident.started_at.isoformat() if incident.started_at else None,
-            "resolved_at": incident.resolved_at.isoformat() if incident.resolved_at else None,
-            "closed_at": incident.closed_at.isoformat() if incident.closed_at else None,
+            "alert_triggered_at": fmt(incident.alert_triggered_at),
+            "acknowledged_at": fmt(incident.acknowledged_at),
+            "started_at": fmt(incident.started_at),
+            "resolved_at": fmt(incident.resolved_at),
+            "closed_at": fmt(incident.closed_at),
         },
         "creator": {
             "id": incident.creator.id if incident.creator else None,
@@ -151,7 +159,7 @@ def generate_json_report(incident: models.Incident) -> dict:
                 "id": t.id,
                 "event_type": t.event_type,
                 "description": t.description,
-                "occurred_at": t.occurred_at.isoformat() if t.occurred_at else None,
+                "occurred_at": fmt(t.occurred_at),
             }
             for t in sorted(incident.timelines, key=lambda x: x.occurred_at)
         ],
@@ -162,7 +170,10 @@ def generate_json_report(incident: models.Incident) -> dict:
                 "description": a.description,
                 "status": a.status.value if hasattr(a.status, 'value') else a.status,
                 "priority": a.priority,
-                "due_date": a.due_date.isoformat() if a.due_date else None,
+                "due_date": fmt(a.due_date),
+                "original_due_date": fmt(a.original_due_date),
+                "completed_at": fmt(a.completed_at),
+                "completed_evidence": a.completed_evidence,
                 "assignee": {
                     "id": a.assignee.id if a.assignee else None,
                     "username": a.assignee.username if a.assignee else None,
@@ -179,14 +190,59 @@ def generate_json_report(incident: models.Incident) -> dict:
             }
             for rel in incident.related_incidents
         ],
-        "created_at": incident.created_at.isoformat() if incident.created_at else None,
-        "updated_at": incident.updated_at.isoformat() if incident.updated_at else None,
+        "created_at": fmt(incident.created_at),
+        "updated_at": fmt(incident.updated_at),
     }
+
+
+def stream_markdown_chunks(
+    incidents: list,
+    use_local_tz: bool = True,
+    chunk_size: int = 8192
+) -> Generator[str, None, None]:
+    buffer = ""
+    for i, incident in enumerate(incidents):
+        report = generate_markdown_report(incident, use_local_tz)
+        if i > 0:
+            buffer += "\n\n---\n\n"
+        buffer += report
+
+        while len(buffer) >= chunk_size:
+            yield buffer[:chunk_size]
+            buffer = buffer[chunk_size:]
+
+    if buffer:
+        yield buffer
+
+
+def stream_json_chunks(
+    incidents: list,
+    use_local_tz: bool = True,
+    chunk_size: int = 8192
+) -> Generator[str, None, None]:
+    yield '{"count": ' + str(len(incidents)) + ', "incidents": ['
+
+    for i, incident in enumerate(incidents):
+        report = generate_json_report(incident, use_local_tz)
+        json_str = json.dumps(report, ensure_ascii=False)
+        if i > 0:
+            json_str = "," + json_str
+
+        buffer = json_str
+        while len(buffer) >= chunk_size:
+            yield buffer[:chunk_size]
+            buffer = buffer[chunk_size:]
+        if buffer:
+            yield buffer
+
+    yield "]}"
 
 
 @router.get("/incidents/{incident_id}/export/markdown")
 async def export_incident_markdown(
     incident_id: int,
+    stream: bool = Query(False, description="是否使用流式导出，适合大文件"),
+    use_local_tz: bool = Query(True, description="是否使用事故本地时区显示时间"),
     db: Session = Depends(get_db),
     current_user: models.User = Depends(get_current_user)
 ):
@@ -197,9 +253,21 @@ async def export_incident_markdown(
             detail="Incident not found"
         )
 
-    markdown_content = generate_markdown_report(incident)
     filename = f"incident_{incident_id}_postmortem.md"
 
+    if stream:
+        def gen():
+            yield generate_markdown_report(incident, use_local_tz)
+
+        return StreamingResponse(
+            gen(),
+            media_type="text/markdown; charset=utf-8",
+            headers={
+                "Content-Disposition": f"attachment; filename={filename}"
+            }
+        )
+
+    markdown_content = generate_markdown_report(incident, use_local_tz)
     return Response(
         content=markdown_content,
         media_type="text/markdown; charset=utf-8",
@@ -212,6 +280,7 @@ async def export_incident_markdown(
 @router.get("/incidents/{incident_id}/export/json")
 async def export_incident_json(
     incident_id: int,
+    use_local_tz: bool = Query(True, description="是否使用事故本地时区显示时间"),
     db: Session = Depends(get_db),
     current_user: models.User = Depends(get_current_user)
 ):
@@ -222,7 +291,7 @@ async def export_incident_json(
             detail="Incident not found"
         )
 
-    report_data = generate_json_report(incident)
+    report_data = generate_json_report(incident, use_local_tz)
     filename = f"incident_{incident_id}_postmortem.json"
 
     return JSONResponse(
@@ -237,7 +306,9 @@ async def export_incident_json(
 async def export_incidents_batch(
     status: schemas.IncidentStatus = None,
     severity: schemas.IncidentSeverity = None,
-    export_format: str = "json",
+    export_format: str = Query("json", pattern="^(json|markdown)$"),
+    stream: bool = Query(False, description="是否使用流式导出"),
+    use_local_tz: bool = Query(True, description="是否使用本地时区"),
     db: Session = Depends(get_db),
     current_user: models.User = Depends(get_current_user)
 ):
@@ -247,38 +318,59 @@ async def export_incidents_batch(
     if severity:
         query = query.filter(models.Incident.severity == severity)
 
-    incidents = query.order_by(models.Incident.created_at.desc()).all()
+    if stream:
+        incidents = query.yield_per(100)
+    else:
+        incidents = query.order_by(models.Incident.created_at.desc()).all()
 
     if export_format == "markdown":
-        contents = []
-        for incident in incidents:
-            contents.append(generate_markdown_report(incident))
-            contents.append("\n\n---\n\n")
-
-        content = "".join(contents)
         filename = "incidents_postmortem_batch.md"
-        return Response(
-            content=content,
-            media_type="text/markdown; charset=utf-8",
-            headers={
-                "Content-Disposition": f"attachment; filename={filename}"
-            }
-        )
+        if stream:
+            return StreamingResponse(
+                stream_markdown_chunks(incidents, use_local_tz),
+                media_type="text/markdown; charset=utf-8",
+                headers={
+                    "Content-Disposition": f"attachment; filename={filename}"
+                }
+            )
+        else:
+            contents = []
+            for incident in incidents:
+                contents.append(generate_markdown_report(incident, use_local_tz))
+                contents.append("\n\n---\n\n")
+            content = "".join(contents)
+            return Response(
+                content=content,
+                media_type="text/markdown; charset=utf-8",
+                headers={
+                    "Content-Disposition": f"attachment; filename={filename}"
+                }
+            )
     else:
-        reports = [generate_json_report(incident) for incident in incidents]
         filename = "incidents_postmortem_batch.json"
-        return JSONResponse(
-            content={"count": len(reports), "incidents": reports},
-            headers={
-                "Content-Disposition": f"attachment; filename={filename}"
-            }
-        )
+        if stream:
+            return StreamingResponse(
+                stream_json_chunks(incidents, use_local_tz),
+                media_type="application/json; charset=utf-8",
+                headers={
+                    "Content-Disposition": f"attachment; filename={filename}"
+                }
+            )
+        else:
+            reports = [generate_json_report(incident, use_local_tz) for incident in incidents]
+            return JSONResponse(
+                content={"count": len(reports), "incidents": reports},
+                headers={
+                    "Content-Disposition": f"attachment; filename={filename}"
+                }
+            )
 
 
 @router.get("/incidents/{incident_id}/report/preview")
 async def preview_report(
     incident_id: int,
-    format: str = "markdown",
+    format: str = Query("markdown", pattern="^(markdown|json)$"),
+    use_local_tz: bool = Query(True, description="是否使用本地时区"),
     db: Session = Depends(get_db),
     current_user: models.User = Depends(get_current_user)
 ):
@@ -292,7 +384,8 @@ async def preview_report(
     if format == "markdown":
         return {
             "format": "markdown",
-            "content": generate_markdown_report(incident)
+            "timezone": incident.timezone if use_local_tz else "UTC",
+            "content": generate_markdown_report(incident, use_local_tz)
         }
     else:
-        return generate_json_report(incident)
+        return generate_json_report(incident, use_local_tz)

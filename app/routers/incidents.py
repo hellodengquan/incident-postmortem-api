@@ -13,7 +13,7 @@ router = APIRouter(prefix="/incidents", tags=["事故复盘"])
 async def list_incidents(
     page: int = Query(1, ge=1),
     page_size: int = Query(10, ge=1, le=100),
-    status: Optional[schemas.IncidentStatus] = None,
+    status_filter: Optional[schemas.IncidentStatus] = Query(None, alias="status"),
     severity: Optional[schemas.IncidentSeverity] = None,
     responsible_team: Optional[str] = None,
     keyword: Optional[str] = None,
@@ -22,8 +22,8 @@ async def list_incidents(
 ):
     query = db.query(models.Incident)
 
-    if status:
-        query = query.filter(models.Incident.status == status)
+    if status_filter:
+        query = query.filter(models.Incident.status == status_filter)
     if severity:
         query = query.filter(models.Incident.severity == severity)
     if responsible_team:
@@ -54,34 +54,43 @@ async def create_incident(
     db: Session = Depends(get_db),
     current_user: models.User = Depends(require_role(["admin", "editor"]))
 ):
-    db_incident = models.Incident(
-        title=incident.title,
-        description=incident.description,
-        status=incident.status,
-        severity=incident.severity,
-        responsible_team=incident.responsible_team,
-        impact_scope=incident.impact_scope,
-        root_cause=incident.root_cause,
-        summary=incident.summary,
-        lessons_learned=incident.lessons_learned,
-        alert_triggered_at=incident.alert_triggered_at,
-        acknowledged_at=incident.acknowledged_at,
-        started_at=incident.started_at,
-        resolved_at=incident.resolved_at,
-        closed_at=incident.closed_at,
-        creator_id=current_user.id
-    )
-    db.add(db_incident)
-    db.flush()
+    try:
+        db_incident = models.Incident(
+            title=incident.title,
+            description=incident.description,
+            status=incident.status,
+            severity=incident.severity,
+            responsible_team=incident.responsible_team,
+            impact_scope=incident.impact_scope,
+            root_cause=incident.root_cause,
+            summary=incident.summary,
+            lessons_learned=incident.lessons_learned,
+            alert_triggered_at=incident.alert_triggered_at,
+            acknowledged_at=incident.acknowledged_at,
+            started_at=incident.started_at,
+            resolved_at=incident.resolved_at,
+            closed_at=incident.closed_at,
+            timezone=incident.timezone,
+            creator_id=current_user.id
+        )
+        db.add(db_incident)
+        db.flush()
 
-    if incident.tags:
-        for tag in incident.tags:
-            db_tag = models.IncidentTag(incident_id=db_incident.id, tag=tag)
-            db.add(db_tag)
+        if incident.tags:
+            for tag in incident.tags:
+                db_tag = models.IncidentTag(incident_id=db_incident.id, tag=tag)
+                db.add(db_tag)
+            db.flush()
 
-    db.commit()
-    db.refresh(db_incident)
-    return db_incident
+        db.commit()
+        db.refresh(db_incident)
+        return db_incident
+    except Exception as e:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"创建事故失败: {str(e)}"
+        )
 
 
 @router.get("/{incident_id}", response_model=schemas.IncidentResponse)
@@ -106,20 +115,31 @@ async def update_incident(
     db: Session = Depends(get_db),
     current_user: models.User = Depends(require_role(["admin", "editor"]))
 ):
-    db_incident = db.query(models.Incident).filter(models.Incident.id == incident_id).first()
-    if not db_incident:
+    try:
+        db_incident = db.query(models.Incident).filter(models.Incident.id == incident_id).first()
+        if not db_incident:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Incident not found"
+            )
+
+        update_data = incident_update.dict(exclude_unset=True)
+        for key, value in update_data.items():
+            setattr(db_incident, key, value)
+
+        db.flush()
+        db.commit()
+        db.refresh(db_incident)
+        return db_incident
+    except HTTPException:
+        db.rollback()
+        raise
+    except Exception as e:
+        db.rollback()
         raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Incident not found"
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"更新事故失败: {str(e)}"
         )
-
-    update_data = incident_update.dict(exclude_unset=True)
-    for key, value in update_data.items():
-        setattr(db_incident, key, value)
-
-    db.commit()
-    db.refresh(db_incident)
-    return db_incident
 
 
 @router.delete("/{incident_id}", status_code=status.HTTP_204_NO_CONTENT)
@@ -128,14 +148,24 @@ async def delete_incident(
     db: Session = Depends(get_db),
     current_user: models.User = Depends(require_role(["admin"]))
 ):
-    db_incident = db.query(models.Incident).filter(models.Incident.id == incident_id).first()
-    if not db_incident:
+    try:
+        db_incident = db.query(models.Incident).filter(models.Incident.id == incident_id).first()
+        if not db_incident:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Incident not found"
+            )
+        db.delete(db_incident)
+        db.commit()
+    except HTTPException:
+        db.rollback()
+        raise
+    except Exception as e:
+        db.rollback()
         raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Incident not found"
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"删除事故失败: {str(e)}"
         )
-    db.delete(db_incident)
-    db.commit()
     return None
 
 
@@ -161,24 +191,35 @@ async def create_timeline(
     db: Session = Depends(get_db),
     current_user: models.User = Depends(require_role(["admin", "editor"]))
 ):
-    incident = db.query(models.Incident).filter(models.Incident.id == incident_id).first()
-    if not incident:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Incident not found"
-        )
+    try:
+        incident = db.query(models.Incident).filter(models.Incident.id == incident_id).first()
+        if not incident:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Incident not found"
+            )
 
-    db_timeline = models.Timeline(
-        incident_id=incident_id,
-        event_type=timeline.event_type,
-        description=timeline.description,
-        occurred_at=timeline.occurred_at,
-        created_by=current_user.id
-    )
-    db.add(db_timeline)
-    db.commit()
-    db.refresh(db_timeline)
-    return db_timeline
+        db_timeline = models.Timeline(
+            incident_id=incident_id,
+            event_type=timeline.event_type,
+            description=timeline.description,
+            occurred_at=timeline.occurred_at,
+            created_by=current_user.id
+        )
+        db.add(db_timeline)
+        db.flush()
+        db.commit()
+        db.refresh(db_timeline)
+        return db_timeline
+    except HTTPException:
+        db.rollback()
+        raise
+    except Exception as e:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"创建时间线失败: {str(e)}"
+        )
 
 
 @router.put("/{incident_id}/timelines/{timeline_id}", response_model=schemas.TimelineResponse)
@@ -189,23 +230,34 @@ async def update_timeline(
     db: Session = Depends(get_db),
     current_user: models.User = Depends(require_role(["admin", "editor"]))
 ):
-    db_timeline = db.query(models.Timeline).filter(
-        models.Timeline.id == timeline_id,
-        models.Timeline.incident_id == incident_id
-    ).first()
-    if not db_timeline:
+    try:
+        db_timeline = db.query(models.Timeline).filter(
+            models.Timeline.id == timeline_id,
+            models.Timeline.incident_id == incident_id
+        ).first()
+        if not db_timeline:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Timeline not found"
+            )
+
+        update_data = timeline_update.dict(exclude_unset=True)
+        for key, value in update_data.items():
+            setattr(db_timeline, key, value)
+
+        db.flush()
+        db.commit()
+        db.refresh(db_timeline)
+        return db_timeline
+    except HTTPException:
+        db.rollback()
+        raise
+    except Exception as e:
+        db.rollback()
         raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Timeline not found"
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"更新时间线失败: {str(e)}"
         )
-
-    update_data = timeline_update.dict(exclude_unset=True)
-    for key, value in update_data.items():
-        setattr(db_timeline, key, value)
-
-    db.commit()
-    db.refresh(db_timeline)
-    return db_timeline
 
 
 @router.delete("/{incident_id}/timelines/{timeline_id}", status_code=status.HTTP_204_NO_CONTENT)
@@ -215,15 +267,25 @@ async def delete_timeline(
     db: Session = Depends(get_db),
     current_user: models.User = Depends(require_role(["admin"]))
 ):
-    db_timeline = db.query(models.Timeline).filter(
-        models.Timeline.id == timeline_id,
-        models.Timeline.incident_id == incident_id
-    ).first()
-    if not db_timeline:
+    try:
+        db_timeline = db.query(models.Timeline).filter(
+            models.Timeline.id == timeline_id,
+            models.Timeline.incident_id == incident_id
+        ).first()
+        if not db_timeline:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Timeline not found"
+            )
+        db.delete(db_timeline)
+        db.commit()
+    except HTTPException:
+        db.rollback()
+        raise
+    except Exception as e:
+        db.rollback()
         raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Timeline not found"
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"删除时间线失败: {str(e)}"
         )
-    db.delete(db_timeline)
-    db.commit()
     return None

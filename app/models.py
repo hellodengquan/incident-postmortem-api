@@ -1,4 +1,4 @@
-from sqlalchemy import Column, Integer, String, Text, DateTime, ForeignKey, Boolean, Enum, UniqueConstraint
+from sqlalchemy import Column, Integer, String, Text, DateTime, ForeignKey, Boolean, Enum, UniqueConstraint, JSON
 from sqlalchemy.orm import relationship
 from sqlalchemy.sql import func
 import enum
@@ -31,6 +31,11 @@ class ActionItemStatus(str, enum.Enum):
     IN_PROGRESS = "in_progress"
     COMPLETED = "completed"
     CANCELLED = "cancelled"
+    OVERDUE = "overdue"
+    EXTENSION_REQUESTED = "extension_requested"
+    EXTENSION_APPROVED = "extension_approved"
+    EXTENSION_REJECTED = "extension_rejected"
+    ESCALATED = "escalated"
 
 
 class User(Base):
@@ -43,12 +48,33 @@ class User(Base):
     full_name = Column(String(100))
     role = Column(Enum(UserRole), default=UserRole.VIEWER, nullable=False)
     is_active = Column(Boolean, default=True)
-    created_at = Column(DateTime(timezone=True), server_default=func.now())
-    updated_at = Column(DateTime(timezone=True), onupdate=func.now())
+    is_default_password = Column(Boolean, default=False)
+    last_login_at = Column(DateTime(timezone=True))
+    last_password_change_at = Column(DateTime(timezone=True))
 
     incidents_created = relationship("Incident", foreign_keys="Incident.creator_id", back_populates="creator")
     action_items_assigned = relationship("ActionItem", foreign_keys="ActionItem.assignee_id", back_populates="assignee")
     reminders = relationship("Reminder", back_populates="user")
+    refresh_tokens = relationship("RefreshToken", back_populates="user", cascade="all, delete-orphan")
+    action_items_approved = relationship("ActionItem", foreign_keys="ActionItem.extension_approver_id", back_populates="extension_approver")
+
+    created_at = Column(DateTime(timezone=True), server_default=func.now())
+    updated_at = Column(DateTime(timezone=True), onupdate=func.now())
+
+
+class RefreshToken(Base):
+    __tablename__ = "refresh_tokens"
+
+    id = Column(Integer, primary_key=True, index=True)
+    user_id = Column(Integer, ForeignKey("users.id"), nullable=False)
+    token = Column(String(512), unique=True, index=True, nullable=False)
+    expires_at = Column(DateTime(timezone=True), nullable=False)
+    is_revoked = Column(Boolean, default=False)
+    revoked_at = Column(DateTime(timezone=True))
+
+    user = relationship("User", back_populates="refresh_tokens")
+
+    created_at = Column(DateTime(timezone=True), server_default=func.now())
 
 
 class Incident(Base):
@@ -70,6 +96,7 @@ class Incident(Base):
     started_at = Column(DateTime(timezone=True))
     resolved_at = Column(DateTime(timezone=True))
     closed_at = Column(DateTime(timezone=True))
+    timezone = Column(String(50), default="Asia/Shanghai")
 
     creator_id = Column(Integer, ForeignKey("users.id"))
     creator = relationship("User", foreign_keys=[creator_id], back_populates="incidents_created")
@@ -116,12 +143,46 @@ class ActionItem(Base):
     priority = Column(Integer, default=3)
     due_date = Column(DateTime(timezone=True))
     assignee_id = Column(Integer, ForeignKey("users.id"))
+    original_due_date = Column(DateTime(timezone=True))
+    extension_due_date = Column(DateTime(timezone=True))
+    extension_reason = Column(Text)
+    extension_approver_id = Column(Integer, ForeignKey("users.id"))
+    extension_approved_at = Column(DateTime(timezone=True))
+    completed_at = Column(DateTime(timezone=True))
+    completed_evidence = Column(Text)
+    review_notes = Column(Text)
+    reviewed_by = Column(Integer, ForeignKey("users.id"))
+    reviewed_at = Column(DateTime(timezone=True))
+    is_overdue_notified = Column(Boolean, default=False)
+    overdue_count = Column(Integer, default=0)
+    escalation_level = Column(Integer, default=0)
+    escalated_at = Column(DateTime(timezone=True))
+    escalated_by = Column(Integer, ForeignKey("users.id"))
+    escalated_to_id = Column(Integer, ForeignKey("users.id"))
 
     incident = relationship("Incident", back_populates="action_items")
     assignee = relationship("User", foreign_keys=[assignee_id], back_populates="action_items_assigned")
+    extension_approver = relationship("User", foreign_keys=[extension_approver_id], back_populates="action_items_approved")
+    history_logs = relationship("ActionItemHistory", back_populates="action_item", cascade="all, delete-orphan")
 
     created_at = Column(DateTime(timezone=True), server_default=func.now())
     updated_at = Column(DateTime(timezone=True), onupdate=func.now())
+
+
+class ActionItemHistory(Base):
+    __tablename__ = "action_item_history"
+
+    id = Column(Integer, primary_key=True, index=True)
+    action_item_id = Column(Integer, ForeignKey("action_items.id"), nullable=False)
+    action_type = Column(String(50), nullable=False)
+    old_value = Column(Text)
+    new_value = Column(Text)
+    changed_by = Column(Integer, ForeignKey("users.id"))
+
+    action_item = relationship("ActionItem", back_populates="history_logs")
+    changer = relationship("User", foreign_keys=[changed_by])
+
+    created_at = Column(DateTime(timezone=True), server_default=func.now())
 
 
 class Reminder(Base):
@@ -135,6 +196,10 @@ class Reminder(Base):
     is_sent = Column(Boolean, default=False)
     scheduled_at = Column(DateTime(timezone=True), nullable=False)
     sent_at = Column(DateTime(timezone=True))
+    retry_count = Column(Integer, default=0)
+    backoff_seconds = Column(Integer, default=3600)
+    related_entity_id = Column(Integer)
+    related_entity_type = Column(String(50))
 
     incident = relationship("Incident", back_populates="reminders")
     user = relationship("User", back_populates="reminders")

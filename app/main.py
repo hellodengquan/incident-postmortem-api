@@ -36,20 +36,21 @@ def startup_event():
 
 
 def _init_default_admin(db):
-    admin = db.query(models.User).filter(models.User.username == "admin").first()
+    admin = db.query(models.User).filter(models.User.username == settings.DEFAULT_ADMIN_USERNAME).first()
     if not admin:
-        hashed_password = get_password_hash("admin123")
+        hashed_password = get_password_hash(settings.DEFAULT_ADMIN_PASSWORD)
         admin_user = models.User(
-            username="admin",
+            username=settings.DEFAULT_ADMIN_USERNAME,
             email="admin@example.com",
             full_name="系统管理员",
             hashed_password=hashed_password,
             role=models.UserRole.ADMIN,
-            is_active=True
+            is_active=True,
+            is_default_password=True
         )
         db.add(admin_user)
         db.commit()
-        print("默认管理员账号已创建: admin / admin123")
+        print(f"默认管理员账号已创建: {settings.DEFAULT_ADMIN_USERNAME} / {settings.DEFAULT_ADMIN_PASSWORD}")
 
 
 @app.get("/", tags=["根路径"])

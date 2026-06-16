@@ -29,6 +29,11 @@ class ActionItemStatus(str, Enum):
     IN_PROGRESS = "in_progress"
     COMPLETED = "completed"
     CANCELLED = "cancelled"
+    OVERDUE = "overdue"
+    EXTENSION_REQUESTED = "extension_requested"
+    EXTENSION_APPROVED = "extension_approved"
+    EXTENSION_REJECTED = "extension_rejected"
+    ESCALATED = "escalated"
 
 
 class UserBase(BaseModel):
@@ -49,9 +54,17 @@ class UserUpdate(BaseModel):
     is_active: Optional[bool] = None
 
 
+class ChangePasswordRequest(BaseModel):
+    old_password: str
+    new_password: str
+
+
 class UserResponse(UserBase):
     id: int
     is_active: bool
+    is_default_password: bool = False
+    last_login_at: Optional[datetime] = None
+    last_password_change_at: Optional[datetime] = None
     created_at: datetime
     updated_at: Optional[datetime] = None
 
@@ -62,10 +75,22 @@ class UserResponse(UserBase):
 class Token(BaseModel):
     access_token: str
     token_type: str
+    refresh_token: Optional[str] = None
+    expires_in: Optional[int] = None
+    must_change_password: bool = False
+
+
+class LoginResponse(Token):
+    user: UserResponse
 
 
 class TokenData(BaseModel):
     username: Optional[str] = None
+    token_type: Optional[str] = "access"
+
+
+class RefreshTokenRequest(BaseModel):
+    refresh_token: str
 
 
 class TimelineBase(BaseModel):
@@ -94,6 +119,19 @@ class TimelineResponse(TimelineBase):
         from_attributes = True
 
 
+class ActionItemHistoryResponse(BaseModel):
+    id: int
+    action_item_id: int
+    action_type: str
+    old_value: Optional[str] = None
+    new_value: Optional[str] = None
+    changed_by: Optional[int] = None
+    created_at: datetime
+
+    class Config:
+        from_attributes = True
+
+
 class ActionItemBase(BaseModel):
     title: str
     description: Optional[str] = None
@@ -114,11 +152,49 @@ class ActionItemUpdate(BaseModel):
     priority: Optional[int] = None
     due_date: Optional[datetime] = None
     assignee_id: Optional[int] = None
+    completed_evidence: Optional[str] = None
+
+
+class ExtensionRequest(BaseModel):
+    extension_due_date: datetime
+    extension_reason: str
+
+
+class ExtensionReview(BaseModel):
+    approved: bool
+    review_notes: Optional[str] = None
+
+
+class ActionItemReview(BaseModel):
+    review_notes: Optional[str] = None
+    approved: bool = True
+
+
+class EscalationRequest(BaseModel):
+    reason: str
+    escalate_to_id: Optional[int] = None
 
 
 class ActionItemResponse(ActionItemBase):
     id: int
     incident_id: int
+    original_due_date: Optional[datetime] = None
+    extension_due_date: Optional[datetime] = None
+    extension_reason: Optional[str] = None
+    extension_approver_id: Optional[int] = None
+    extension_approved_at: Optional[datetime] = None
+    completed_at: Optional[datetime] = None
+    completed_evidence: Optional[str] = None
+    review_notes: Optional[str] = None
+    reviewed_by: Optional[int] = None
+    reviewed_at: Optional[datetime] = None
+    is_overdue_notified: bool = False
+    overdue_count: int = 0
+    escalation_level: int = 0
+    escalated_at: Optional[datetime] = None
+    escalated_by: Optional[int] = None
+    escalated_to_id: Optional[int] = None
+    history_logs: List[ActionItemHistoryResponse] = []
     created_at: datetime
     updated_at: Optional[datetime] = None
 
@@ -131,6 +207,9 @@ class ReminderBase(BaseModel):
     message: str
     reminder_type: str
     scheduled_at: datetime
+    incident_id: int
+    related_entity_id: Optional[int] = None
+    related_entity_type: Optional[str] = None
 
 
 class ReminderCreate(ReminderBase):
@@ -142,6 +221,8 @@ class ReminderResponse(ReminderBase):
     incident_id: int
     is_sent: bool
     sent_at: Optional[datetime] = None
+    retry_count: int = 0
+    backoff_seconds: int = 3600
     created_at: datetime
 
     class Config:
@@ -190,6 +271,7 @@ class IncidentBase(BaseModel):
     started_at: Optional[datetime] = None
     resolved_at: Optional[datetime] = None
     closed_at: Optional[datetime] = None
+    timezone: Optional[str] = "Asia/Shanghai"
 
 
 class IncidentCreate(IncidentBase):
@@ -211,6 +293,7 @@ class IncidentUpdate(BaseModel):
     started_at: Optional[datetime] = None
     resolved_at: Optional[datetime] = None
     closed_at: Optional[datetime] = None
+    timezone: Optional[str] = None
 
 
 class IncidentResponse(IncidentBase):

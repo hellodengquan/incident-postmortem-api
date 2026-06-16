@@ -4,6 +4,7 @@ from typing import List
 
 from app.database import get_db
 from app.auth import get_current_user, require_role
+from app.config import settings
 from app import models, schemas
 
 router = APIRouter(tags=["相似事故关联"])
@@ -114,6 +115,7 @@ async def remove_related_incident(
 async def find_similar_incidents(
     incident_id: int,
     limit: int = Query(10, ge=1, le=50),
+    min_similarity: float = Query(None, ge=0.0, le=1.0, description="最小相似度阈值，默认使用配置"),
     db: Session = Depends(get_db),
     current_user: models.User = Depends(get_current_user)
 ):
@@ -123,6 +125,8 @@ async def find_similar_incidents(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Incident not found"
         )
+
+    threshold = min_similarity if min_similarity is not None else settings.SIMILARITY_THRESHOLD
 
     current_tags = db.query(models.IncidentTag).filter(
         models.IncidentTag.incident_id == incident_id
@@ -161,7 +165,7 @@ async def find_similar_incidents(
             )
             score += root_cause_similarity * 0.2
 
-        if score > 0:
+        if score >= threshold:
             similar_results.append(
                 schemas.SimilarIncidentResult(
                     incident=other_incident,

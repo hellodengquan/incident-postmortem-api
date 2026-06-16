@@ -1,12 +1,26 @@
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Depends, HTTPException, Query, status, Body
 from sqlalchemy.orm import Session
 from typing import List, Optional
+from datetime import datetime
 
 from app.database import get_db
-from app.auth import get_current_user, require_role
+from app.auth import get_current_user, require_role, add_action_item_history
 from app import models, schemas
 
 router = APIRouter(prefix="/incidents/{incident_id}/action-items", tags=["改进措施"])
+
+
+def _check_and_update_overdue(db: Session, action_item: models.ActionItem) -> None:
+    if action_item.due_date and action_item.status not in [
+        models.ActionItemStatus.COMPLETED,
+        models.ActionItemStatus.CANCELLED,
+        models.ActionItemStatus.OVERDUE
+    ]:
+        now = datetime.utcnow()
+        if action_item.due_date < now:
+            old_status = action_item.status.value if hasattr(action_item.status, 'value') else action_item.status
+            action_item.status = models.ActionItemStatus.OVERDUE
+            action_item.overdue_count = (action_item.overdue_count or 0) + 1
 
 
 @router.get("", response_model=List[schemas.ActionItemResponse])
@@ -27,7 +41,12 @@ async def list_action_items(
     if status:
         query = query.filter(models.ActionItem.status == status)
 
-    return query.order_by(models.ActionItem.priority, models.ActionItem.created_at.desc()).all()
+    items = query.order_by(models.ActionItem.priority, models.ActionItem.created_at.desc()).all()
+    for item in items:
+        _check_and_update_overdue(db, item)
+    db.commit()
+
+    return items
 
 
 @router.post("", response_model=schemas.ActionItemResponse, status_code=status.HTTP_201_CREATED)
@@ -37,34 +56,52 @@ async def create_action_item(
     db: Session = Depends(get_db),
     current_user: models.User = Depends(require_role(["admin", "editor"]))
 ):
-    incident = db.query(models.Incident).filter(models.Incident.id == incident_id).first()
-    if not incident:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Incident not found"
-        )
-
-    if action_item.assignee_id:
-        assignee = db.query(models.User).filter(models.User.id == action_item.assignee_id).first()
-        if not assignee:
+    try:
+        incident = db.query(models.Incident).filter(models.Incident.id == incident_id).first()
+        if not incident:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
-                detail="Assignee not found"
+                detail="Incident not found"
             )
 
-    db_action_item = models.ActionItem(
-        incident_id=incident_id,
-        title=action_item.title,
-        description=action_item.description,
-        status=action_item.status,
-        priority=action_item.priority,
-        due_date=action_item.due_date,
-        assignee_id=action_item.assignee_id
-    )
-    db.add(db_action_item)
-    db.commit()
-    db.refresh(db_action_item)
-    return db_action_item
+        if action_item.assignee_id:
+            assignee = db.query(models.User).filter(models.User.id == action_item.assignee_id).first()
+            if not assignee:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail="Assignee not found"
+                )
+
+        db_action_item = models.ActionItem(
+            incident_id=incident_id,
+            title=action_item.title,
+            description=action_item.description,
+            status=action_item.status,
+            priority=action_item.priority,
+            due_date=action_item.due_date,
+            assignee_id=action_item.assignee_id,
+            original_due_date=action_item.due_date
+        )
+        db.add(db_action_item)
+        db.flush()
+
+        add_action_item_history(
+            db, db_action_item.id, "create", current_user.id,
+            new_value=action_item.title
+        )
+
+        db.commit()
+        db.refresh(db_action_item)
+        return db_action_item
+    except HTTPException:
+        db.rollback()
+        raise
+    except Exception as e:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"创建改进措施失败: {str(e)}"
+        )
 
 
 @router.get("/{action_item_id}", response_model=schemas.ActionItemResponse)
@@ -83,6 +120,9 @@ async def get_action_item(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Action item not found"
         )
+    _check_and_update_overdue(db, action_item)
+    db.commit()
+    db.refresh(action_item)
     return action_item
 
 
@@ -94,31 +134,58 @@ async def update_action_item(
     db: Session = Depends(get_db),
     current_user: models.User = Depends(require_role(["admin", "editor"]))
 ):
-    db_action_item = db.query(models.ActionItem).filter(
-        models.ActionItem.id == action_item_id,
-        models.ActionItem.incident_id == incident_id
-    ).first()
-    if not db_action_item:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Action item not found"
-        )
-
-    if action_item_update.assignee_id:
-        assignee = db.query(models.User).filter(models.User.id == action_item_update.assignee_id).first()
-        if not assignee:
+    try:
+        db_action_item = db.query(models.ActionItem).filter(
+            models.ActionItem.id == action_item_id,
+            models.ActionItem.incident_id == incident_id
+        ).first()
+        if not db_action_item:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
-                detail="Assignee not found"
+                detail="Action item not found"
             )
 
-    update_data = action_item_update.dict(exclude_unset=True)
-    for key, value in update_data.items():
-        setattr(db_action_item, key, value)
+        if action_item_update.assignee_id:
+            assignee = db.query(models.User).filter(models.User.id == action_item_update.assignee_id).first()
+            if not assignee:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail="Assignee not found"
+                )
 
-    db.commit()
-    db.refresh(db_action_item)
-    return db_action_item
+        old_status = db_action_item.status.value if hasattr(db_action_item.status, 'value') else db_action_item.status
+
+        update_data = action_item_update.dict(exclude_unset=True)
+
+        if 'status' in update_data:
+            new_status = update_data['status']
+            if new_status == models.ActionItemStatus.COMPLETED and old_status != models.ActionItemStatus.COMPLETED:
+                update_data['completed_at'] = datetime.utcnow()
+                add_action_item_history(
+                    db, db_action_item.id, "status_change", current_user.id,
+                    old_value=old_status, new_value="completed"
+                )
+            elif action_item_update.completed_evidence:
+                update_data['completed_evidence'] = action_item_update.completed_evidence
+
+        for key, value in update_data.items():
+            setattr(db_action_item, key, value)
+
+        _check_and_update_overdue(db, db_action_item)
+
+        db.flush()
+        db.commit()
+        db.refresh(db_action_item)
+        return db_action_item
+    except HTTPException:
+        db.rollback()
+        raise
+    except Exception as e:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"更新改进措施失败: {str(e)}"
+        )
 
 
 @router.delete("/{action_item_id}", status_code=status.HTTP_204_NO_CONTENT)
@@ -128,15 +195,381 @@ async def delete_action_item(
     db: Session = Depends(get_db),
     current_user: models.User = Depends(require_role(["admin"]))
 ):
-    db_action_item = db.query(models.ActionItem).filter(
+    try:
+        db_action_item = db.query(models.ActionItem).filter(
+            models.ActionItem.id == action_item_id,
+            models.ActionItem.incident_id == incident_id
+        ).first()
+        if not db_action_item:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Action item not found"
+            )
+        db.delete(db_action_item)
+        db.commit()
+    except HTTPException:
+        db.rollback()
+        raise
+    except Exception as e:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"删除改进措施失败: {str(e)}"
+        )
+    return None
+
+
+@router.post("/{action_item_id}/request-extension", response_model=schemas.ActionItemResponse)
+async def request_extension(
+    incident_id: int,
+    action_item_id: int,
+    request: schemas.ExtensionRequest = Body(...),
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(require_role(["admin", "editor"]))
+):
+    try:
+        db_action_item = db.query(models.ActionItem).filter(
+            models.ActionItem.id == action_item_id,
+            models.ActionItem.incident_id == incident_id
+        ).first()
+        if not db_action_item:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Action item not found"
+            )
+
+        if db_action_item.assignee_id != current_user.id and current_user.role != models.UserRole.ADMIN:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="只有负责人或管理员可以申请延期"
+            )
+
+        if db_action_item.status == models.ActionItemStatus.COMPLETED:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="已完成的改进措施无需延期"
+            )
+
+        old_due = db_action_item.due_date.isoformat() if db_action_item.due_date else None
+        db_action_item.extension_due_date = request.extension_due_date
+        db_action_item.extension_reason = request.extension_reason
+        db_action_item.status = models.ActionItemStatus.EXTENSION_REQUESTED
+
+        add_action_item_history(
+            db, db_action_item.id, "extension_request", current_user.id,
+            old_value=old_due, new_value=f"{request.extension_due_date.isoformat()} | {request.extension_reason}"
+        )
+
+        db.flush()
+        db.commit()
+        db.refresh(db_action_item)
+        return db_action_item
+    except HTTPException:
+        db.rollback()
+        raise
+    except Exception as e:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"申请延期失败: {str(e)}"
+        )
+
+
+@router.post("/{action_item_id}/review-extension", response_model=schemas.ActionItemResponse)
+async def review_extension(
+    incident_id: int,
+    action_item_id: int,
+    review: schemas.ExtensionReview = Body(...),
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(require_role(["admin", "editor"]))
+):
+    try:
+        db_action_item = db.query(models.ActionItem).filter(
+            models.ActionItem.id == action_item_id,
+            models.ActionItem.incident_id == incident_id
+        ).first()
+        if not db_action_item:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Action item not found"
+            )
+
+        if db_action_item.status != models.ActionItemStatus.EXTENSION_REQUESTED:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="当前状态不允许审批延期"
+            )
+
+        if review.approved:
+            db_action_item.status = models.ActionItemStatus.EXTENSION_APPROVED
+            db_action_item.original_due_date = db_action_item.due_date
+            db_action_item.due_date = db_action_item.extension_due_date
+            db_action_item.extension_approver_id = current_user.id
+            db_action_item.extension_approved_at = datetime.utcnow()
+
+            add_action_item_history(
+                db, db_action_item.id, "extension_approved", current_user.id,
+                old_value="pending", new_value=f"approved: {db_action_item.extension_due_date.isoformat()}"
+            )
+        else:
+            db_action_item.status = models.ActionItemStatus.EXTENSION_REJECTED
+            db_action_item.extension_approver_id = current_user.id
+            db_action_item.extension_approved_at = datetime.utcnow()
+
+            add_action_item_history(
+                db, db_action_item.id, "extension_rejected", current_user.id,
+                old_value="pending", new_value=f"rejected: {review.review_notes or ''}"
+            )
+
+        if review.review_notes:
+            db_action_item.review_notes = (db_action_item.review_notes or "") + f"\n延期审批: {review.review_notes}"
+
+        db.flush()
+        db.commit()
+        db.refresh(db_action_item)
+        return db_action_item
+    except HTTPException:
+        db.rollback()
+        raise
+    except Exception as e:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"审批延期失败: {str(e)}"
+        )
+
+
+@router.post("/{action_item_id}/complete", response_model=schemas.ActionItemResponse)
+async def complete_action_item(
+    incident_id: int,
+    action_item_id: int,
+    evidence: Optional[str] = Body(None, embed=True),
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(require_role(["admin", "editor"]))
+):
+    try:
+        db_action_item = db.query(models.ActionItem).filter(
+            models.ActionItem.id == action_item_id,
+            models.ActionItem.incident_id == incident_id
+        ).first()
+        if not db_action_item:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Action item not found"
+            )
+
+        old_status = db_action_item.status.value if hasattr(db_action_item.status, 'value') else db_action_item.status
+        db_action_item.status = models.ActionItemStatus.COMPLETED
+        db_action_item.completed_at = datetime.utcnow()
+        if evidence:
+            db_action_item.completed_evidence = evidence
+
+        add_action_item_history(
+            db, db_action_item.id, "complete", current_user.id,
+            old_value=old_status, new_value=evidence or "completed"
+        )
+
+        db.flush()
+        db.commit()
+        db.refresh(db_action_item)
+        return db_action_item
+    except HTTPException:
+        db.rollback()
+        raise
+    except Exception as e:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"完成改进措施失败: {str(e)}"
+        )
+
+
+@router.post("/{action_item_id}/review-completion", response_model=schemas.ActionItemResponse)
+async def review_completion(
+    incident_id: int,
+    action_item_id: int,
+    review: schemas.ActionItemReview = Body(...),
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(require_role(["admin"]))
+):
+    try:
+        db_action_item = db.query(models.ActionItem).filter(
+            models.ActionItem.id == action_item_id,
+            models.ActionItem.incident_id == incident_id
+        ).first()
+        if not db_action_item:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Action item not found"
+            )
+
+        if db_action_item.status != models.ActionItemStatus.COMPLETED:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="只有已完成的改进措施可以验收"
+            )
+
+        db_action_item.reviewed_by = current_user.id
+        db_action_item.reviewed_at = datetime.utcnow()
+        if review.review_notes:
+            db_action_item.review_notes = (db_action_item.review_notes or "") + f"\n验收意见: {review.review_notes}"
+
+        if not review.approved:
+            db_action_item.status = models.ActionItemStatus.IN_PROGRESS
+            add_action_item_history(
+                db, db_action_item.id, "completion_rejected", current_user.id,
+                old_value="completed", new_value=f"rejected: {review.review_notes or ''}"
+            )
+        else:
+            add_action_item_history(
+                db, db_action_item.id, "completion_approved", current_user.id,
+                old_value="pending", new_value="approved"
+            )
+
+        db.flush()
+        db.commit()
+        db.refresh(db_action_item)
+        return db_action_item
+    except HTTPException:
+        db.rollback()
+        raise
+    except Exception as e:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"验收改进措施失败: {str(e)}"
+        )
+
+
+@router.get("/{action_item_id}/history", response_model=List[schemas.ActionItemHistoryResponse])
+async def get_action_item_history(
+    incident_id: int,
+    action_item_id: int,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(get_current_user)
+):
+    action_item = db.query(models.ActionItem).filter(
         models.ActionItem.id == action_item_id,
         models.ActionItem.incident_id == incident_id
     ).first()
-    if not db_action_item:
+    if not action_item:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Action item not found"
         )
-    db.delete(db_action_item)
+
+    history = db.query(models.ActionItemHistory).filter(
+        models.ActionItemHistory.action_item_id == action_item_id
+    ).order_by(models.ActionItemHistory.created_at.desc()).all()
+    return history
+
+
+@router.post("/{action_item_id}/escalate", response_model=schemas.ActionItemResponse)
+async def escalate_action_item(
+    incident_id: int,
+    action_item_id: int,
+    escalation: schemas.EscalationRequest = Body(...),
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(require_role(["admin", "editor"]))
+):
+    try:
+        db_action_item = db.query(models.ActionItem).filter(
+            models.ActionItem.id == action_item_id,
+            models.ActionItem.incident_id == incident_id
+        ).first()
+        if not db_action_item:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Action item not found"
+            )
+
+        if db_action_item.status in [models.ActionItemStatus.COMPLETED, models.ActionItemStatus.CANCELLED]:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="已完成或已取消的改进措施无需升级"
+            )
+
+        db_action_item.status = models.ActionItemStatus.ESCALATED
+        db_action_item.escalation_level = (db_action_item.escalation_level or 0) + 1
+        db_action_item.escalated_at = datetime.utcnow()
+        db_action_item.escalated_by = current_user.id
+
+        if escalation.escalate_to_id:
+            target = db.query(models.User).filter(models.User.id == escalation.escalate_to_id).first()
+            if not target:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail="Escalation target user not found"
+                )
+            db_action_item.escalated_to_id = escalation.escalate_to_id
+
+        add_action_item_history(
+            db, db_action_item.id, "escalate", current_user.id,
+            old_value=f"level_{(db_action_item.escalation_level or 0) - 1}",
+            new_value=f"level_{db_action_item.escalation_level} | {escalation.reason}"
+        )
+
+        db.flush()
+        db.commit()
+        db.refresh(db_action_item)
+        return db_action_item
+    except HTTPException:
+        db.rollback()
+        raise
+    except Exception as e:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"升级改进措施失败: {str(e)}"
+        )
+
+
+@router.get("/overdue/summary")
+async def get_overdue_summary(
+    incident_id: int,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(get_current_user)
+):
+    incident = db.query(models.Incident).filter(models.Incident.id == incident_id).first()
+    if not incident:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Incident not found"
+        )
+
+    all_items = db.query(models.ActionItem).filter(
+        models.ActionItem.incident_id == incident_id
+    ).all()
+
+    for item in all_items:
+        _check_and_update_overdue(db, item)
     db.commit()
-    return None
+
+    items = db.query(models.ActionItem).filter(
+        models.ActionItem.incident_id == incident_id
+    ).all()
+
+    total = len(items)
+    completed = sum(1 for i in items if i.status == models.ActionItemStatus.COMPLETED)
+    overdue = sum(1 for i in items if i.status == models.ActionItemStatus.OVERDUE)
+    in_progress = sum(1 for i in items if i.status == models.ActionItemStatus.IN_PROGRESS)
+    escalated = sum(1 for i in items if i.status == models.ActionItemStatus.ESCALATED)
+    extension_requested = sum(1 for i in items if i.status == models.ActionItemStatus.EXTENSION_REQUESTED)
+
+    completion_rate = (completed / total * 100) if total > 0 else 0.0
+
+    return {
+        "incident_id": incident_id,
+        "total": total,
+        "completed": completed,
+        "in_progress": in_progress,
+        "overdue": overdue,
+        "escalated": escalated,
+        "extension_requested": extension_requested,
+        "completion_rate": round(completion_rate, 2),
+        "summary": {
+            "status": "on_track" if completion_rate >= 80 and overdue == 0 else
+                      "needs_attention" if overdue > 0 or escalated > 0 else
+                      "in_progress"
+        }
+    }
