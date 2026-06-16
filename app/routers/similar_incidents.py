@@ -1,0 +1,245 @@
+from fastapi import APIRouter, Depends, HTTPException, Query, status
+from sqlalchemy.orm import Session
+from typing import List
+
+from app.database import get_db
+from app.auth import get_current_user, require_role
+from app import models, schemas
+
+router = APIRouter(tags=["相似事故关联"])
+
+
+@router.get("/incidents/{incident_id}/related", response_model=List[schemas.IncidentRelationResponse])
+async def list_related_incidents(
+    incident_id: int,
+    relation_type: str = "similar",
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(get_current_user)
+):
+    incident = db.query(models.Incident).filter(models.Incident.id == incident_id).first()
+    if not incident:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Incident not found"
+        )
+
+    relations = db.query(models.IncidentRelation).filter(
+        (models.IncidentRelation.incident_id == incident_id) |
+        (models.IncidentRelation.related_incident_id == incident_id),
+        models.IncidentRelation.relation_type == relation_type
+    ).all()
+
+    return relations
+
+
+@router.post("/incidents/{incident_id}/related", response_model=schemas.IncidentRelationResponse, status_code=status.HTTP_201_CREATED)
+async def add_related_incident(
+    incident_id: int,
+    relation: schemas.IncidentRelationCreate,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(require_role(["admin", "editor"]))
+):
+    incident = db.query(models.Incident).filter(models.Incident.id == incident_id).first()
+    if not incident:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Incident not found"
+        )
+
+    related_incident = db.query(models.Incident).filter(
+        models.Incident.id == relation.related_incident_id
+    ).first()
+    if not related_incident:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Related incident not found"
+        )
+
+    if incident_id == relation.related_incident_id:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Cannot relate incident to itself"
+        )
+
+    existing = db.query(models.IncidentRelation).filter(
+        ((models.IncidentRelation.incident_id == incident_id) &
+         (models.IncidentRelation.related_incident_id == relation.related_incident_id)) |
+        ((models.IncidentRelation.incident_id == relation.related_incident_id) &
+         (models.IncidentRelation.related_incident_id == incident_id)),
+        models.IncidentRelation.relation_type == relation.relation_type
+    ).first()
+
+    if existing:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Relation already exists"
+        )
+
+    db_relation = models.IncidentRelation(
+        incident_id=incident_id,
+        related_incident_id=relation.related_incident_id,
+        relation_type=relation.relation_type
+    )
+    db.add(db_relation)
+    db.commit()
+    db.refresh(db_relation)
+    return db_relation
+
+
+@router.delete("/incidents/{incident_id}/related/{relation_id}", status_code=status.HTTP_204_NO_CONTENT)
+async def remove_related_incident(
+    incident_id: int,
+    relation_id: int,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(require_role(["admin", "editor"]))
+):
+    relation = db.query(models.IncidentRelation).filter(
+        models.IncidentRelation.id == relation_id,
+        (models.IncidentRelation.incident_id == incident_id) |
+        (models.IncidentRelation.related_incident_id == incident_id)
+    ).first()
+
+    if not relation:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Relation not found"
+        )
+
+    db.delete(relation)
+    db.commit()
+    return None
+
+
+@router.get("/incidents/{incident_id}/find-similar", response_model=List[schemas.SimilarIncidentResult])
+async def find_similar_incidents(
+    incident_id: int,
+    limit: int = Query(10, ge=1, le=50),
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(get_current_user)
+):
+    incident = db.query(models.Incident).filter(models.Incident.id == incident_id).first()
+    if not incident:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Incident not found"
+        )
+
+    current_tags = db.query(models.IncidentTag).filter(
+        models.IncidentTag.incident_id == incident_id
+    ).all()
+    current_tag_set = {tag.tag for tag in current_tags}
+
+    all_incidents = db.query(models.Incident).filter(
+        models.Incident.id != incident_id
+    ).all()
+
+    similar_results = []
+    for other_incident in all_incidents:
+        score = 0.0
+        common_tags = []
+
+        other_tags = db.query(models.IncidentTag).filter(
+            models.IncidentTag.incident_id == other_incident.id
+        ).all()
+        other_tag_set = {tag.tag for tag in other_tags}
+
+        common_tag_set = current_tag_set & other_tag_set
+        if common_tag_set:
+            common_tags = list(common_tag_set)
+            tag_score = len(common_tag_set) / max(len(current_tag_set), 1)
+            score += tag_score * 0.5
+
+        if other_incident.responsible_team == incident.responsible_team:
+            score += 0.2
+
+        if other_incident.severity == incident.severity:
+            score += 0.1
+
+        if other_incident.root_cause and incident.root_cause:
+            root_cause_similarity = _calculate_text_similarity(
+                incident.root_cause, other_incident.root_cause
+            )
+            score += root_cause_similarity * 0.2
+
+        if score > 0:
+            similar_results.append(
+                schemas.SimilarIncidentResult(
+                    incident=other_incident,
+                    similarity_score=round(score, 4),
+                    common_tags=common_tags
+                )
+            )
+
+    similar_results.sort(key=lambda x: x.similarity_score, reverse=True)
+    return similar_results[:limit]
+
+
+def _calculate_text_similarity(text1: str, text2: str) -> float:
+    if not text1 or not text2:
+        return 0.0
+
+    words1 = set(text1.lower().split())
+    words2 = set(text2.lower().split())
+
+    if not words1 or not words2:
+        return 0.0
+
+    intersection = words1 & words2
+    union = words1 | words2
+
+    return len(intersection) / len(union)
+
+
+@router.post("/incidents/{incident_id}/tags", response_model=List[schemas.IncidentTagResponse])
+async def add_tags(
+    incident_id: int,
+    tags: List[str],
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(require_role(["admin", "editor"]))
+):
+    incident = db.query(models.Incident).filter(models.Incident.id == incident_id).first()
+    if not incident:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Incident not found"
+        )
+
+    added_tags = []
+    for tag in tags:
+        existing = db.query(models.IncidentTag).filter(
+            models.IncidentTag.incident_id == incident_id,
+            models.IncidentTag.tag == tag
+        ).first()
+        if not existing:
+            db_tag = models.IncidentTag(incident_id=incident_id, tag=tag)
+            db.add(db_tag)
+            added_tags.append(db_tag)
+
+    db.commit()
+    for tag in added_tags:
+        db.refresh(tag)
+
+    return added_tags
+
+
+@router.delete("/incidents/{incident_id}/tags/{tag_id}", status_code=status.HTTP_204_NO_CONTENT)
+async def remove_tag(
+    incident_id: int,
+    tag_id: int,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(require_role(["admin", "editor"]))
+):
+    tag = db.query(models.IncidentTag).filter(
+        models.IncidentTag.id == tag_id,
+        models.IncidentTag.incident_id == incident_id
+    ).first()
+
+    if not tag:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Tag not found"
+        )
+
+    db.delete(tag)
+    db.commit()
+    return None
